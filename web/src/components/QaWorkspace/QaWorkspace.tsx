@@ -64,6 +64,7 @@ const SUMMARY_RETRYABLE_CODES = new Set([
   "RAG_COLLECTION_FAILED",
 ]);
 const SUMMARY_CAPACITY_CODE = "QA_SUMMARY_CONTEXT_CAPACITY";
+const SUMMARY_NO_EVIDENCE_CODE = "QA_SUMMARY_NO_EVIDENCE";
 
 function MessageFailure({ message, busy, alreadyRetried, onRetry }: {
   message: QaMessage;
@@ -76,6 +77,11 @@ function MessageFailure({ message, busy, alreadyRetried, onRetry }: {
   if (isSummary && code === SUMMARY_CAPACITY_CODE) {
     return <div className="qa-message__failure" role="alert">
       <span>所选文档超出摘要容量限制。请用更少或更短的文档新建对话，再生成摘要。</span>
+    </div>;
+  }
+  if (isSummary && code === SUMMARY_NO_EVIDENCE_CODE) {
+    return <div className="qa-message__failure" role="alert">
+      <span>所选文档中没有可用于摘要的内容。请确认文档已导入完成，或选择有可读文本的文档新建对话。</span>
     </div>;
   }
   const incomplete = isSummary && code === "QA_SUMMARY_INCOMPLETE";
@@ -153,6 +159,8 @@ export function SummaryStatus({ job, onCancel }: { job?: QaJob; onCancel: () => 
   const active = job.status === "queued" || job.status === "running";
   const statusDetail = job.safe_error_code === SUMMARY_CAPACITY_CODE
     ? "文档超出摘要容量"
-    : `${job.stage} · ${job.progress}%${job.safe_error_code ? ` · ${job.safe_error_code}` : ""}`;
+    : job.safe_error_code === SUMMARY_NO_EVIDENCE_CODE
+      ? "文档暂无可用内容"
+      : `${job.stage} · ${job.progress}%${job.safe_error_code ? ` · ${job.safe_error_code}` : ""}`;
   return <section className="qa-summary-status" aria-live="polite"><strong>学习摘要 · {active ? "生成中" : job.status === "completed" ? "已完成" : job.status === "cancelled" ? "已取消" : "失败"}</strong><span>{statusDetail}</span>{active ? <><span className="qa-summary-status__skeleton" aria-hidden="true" /><Button hierarchy="ghost" onClick={onCancel}>取消生成</Button></> : null}</section>;
 }

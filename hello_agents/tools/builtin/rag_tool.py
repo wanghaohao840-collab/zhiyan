@@ -64,6 +64,7 @@ from hello_agents.tools.builtin.rag_summary_workflow import (
     IncompleteSummaryOutput,
     SummaryCancelled,
     SummaryCapacityError,
+    SummaryNoEvidenceError,
     SummaryOwnershipCheckError,
     SummaryProgressAborted,
     SummaryState,
@@ -530,6 +531,8 @@ class RAGTool(Tool):
             return "QA_SUMMARY_INCOMPLETE", False
         if isinstance(failure, SummaryCapacityError):
             return "QA_SUMMARY_CONTEXT_CAPACITY", False
+        if isinstance(failure, SummaryNoEvidenceError):
+            return "QA_SUMMARY_NO_EVIDENCE", False
         if isinstance(failure, RAGConnectionError):
             return "rag_connection", True
         if isinstance(failure, RAGAuthenticationError):
@@ -2763,6 +2766,10 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
                         f"- {doc_id}: {reason}" for doc_id, reason in ordered_failures.items()
                     )
                     collected["error"] = f"🔍 所选文档没有可用于联合总结的内容\n{details}"
+                    if len(completed) == total_documents and all(
+                        item["status"] == "no_chunks" for item in completed.values()
+                    ):
+                        collected["error_category"] = "no_evidence"
             return collected
 
         def reduce(state: SummaryState) -> SummaryState:
@@ -2882,6 +2889,8 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
             retryable = state.get("retryable", False)
             if state.get("error_category") == "context_capacity":
                 self._last_action_error = SummaryCapacityError("所选文档超出摘要容量限制")
+            elif state.get("error_category") == "no_evidence":
+                self._last_action_error = SummaryNoEvidenceError("所选文档没有可用于联合总结的内容")
             elif state.get("incomplete_output", False) and not retryable:
                 self._last_action_error = IncompleteSummaryOutput("empty_output")
             else:

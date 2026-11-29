@@ -1183,7 +1183,8 @@ def test_summary_does_not_save_incomplete_model_output(
     ("all_maps", "failed", "QA_SUMMARY_CONTEXT_CAPACITY", 0),
     ("mixed_transient", "queued", "QA_RAG_TRANSIENT", 0),
     ("mixed_unknown", "failed", "QA_ENGINE_FAILED", 0),
-    ("empty_index", "failed", "QA_ENGINE_FAILED", 0),
+    ("empty_index", "failed", "QA_SUMMARY_NO_EVIDENCE", 0),
+    ("outside_scope", "failed", "QA_SUMMARY_NO_EVIDENCE", 0),
     ("empty_and_error", "failed", "QA_ENGINE_FAILED", 0),
     ("partial", "completed", None, 2),
     ("config", "failed", "QA_ENGINE_FAILED", 0),
@@ -1218,6 +1219,10 @@ def test_summary_reports_only_confirmed_capacity_failures(
             return read(document_id, limit)
 
         monkeypatch.setattr(pipeline, "get_document_summary_context", read_index)
+    elif scenario == "outside_scope":
+        monkeypatch.setattr(pipeline, "get_document_summary_context", lambda document_id, limit: [
+            {"content": "PRIVATE_OUTSIDE_SCOPE", "metadata": {"document_id": "another-user-document"}},
+        ])
     if scenario == "config":
         monkeypatch.setenv("SUMMARY_MAP_MAX_OUTPUT_TOKENS", "invalid")
     claimed = jobs.claim_next("test-worker", lease_seconds=60)
@@ -1240,6 +1245,11 @@ def test_summary_reports_only_confirmed_capacity_failures(
     ]
     expected_stages = {"reduce": ["reduce"], "all_maps": ["collect"]}
     assert capacity_stages == expected_stages.get(scenario, [])
+    empty_stages = [
+        record.qa_summary_stage for record in caplog.records
+        if getattr(record, "qa_summary_reason", None) == "no_evidence"
+    ]
+    assert empty_stages == (["collect"] if scenario in {"empty_index", "outside_scope"} else [])
     if scenario != "config":
         counts = [
             (record.qa_summary_documents, record.qa_summary_mapped, record.qa_summary_failed)
@@ -1248,7 +1258,7 @@ def test_summary_reports_only_confirmed_capacity_failures(
         ]
         expected_mapped = {"reduce": 2, "partial": 1}.get(scenario, 0)
         assert counts == [(2, expected_mapped, 2 - expected_mapped)] * 2
-    for value in ("PRIVATE_BUDGET_DETAIL", "PRIVATE_ERROR", "doc-0", "doc-1"):
+    for value in ("PRIVATE_BUDGET_DETAIL", "PRIVATE_ERROR", "PRIVATE_OUTSIDE_SCOPE", "doc-0", "doc-1"):
         assert value not in caplog.text
 
 

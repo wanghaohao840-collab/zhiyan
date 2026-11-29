@@ -27,6 +27,10 @@ class SummaryCapacityError(RuntimeError):
     """The required evidence cannot fit into the summary input budget."""
 
 
+class SummaryNoEvidenceError(RuntimeError):
+    """None of the selected documents supplied indexed evidence."""
+
+
 class SummaryOwnershipCheckError(RAGOperationError):
     """The workflow could not verify that the background attempt can continue."""
 
@@ -80,7 +84,7 @@ class SummaryState(TypedDict, total=False):
     incomplete_output: bool
     output_issues: dict[str, int]
     invalid_citations: int
-    error_category: Literal["context_capacity"]
+    error_category: Literal["context_capacity", "no_evidence"]
     error: str
     answer: str
     truncated: bool
@@ -128,6 +132,8 @@ def run_summary_workflow(
                     status, reason = "ok", "none"
                 elif update.get("error_category") == "context_capacity":
                     reason = "context_capacity"
+                elif update.get("error_category") == "no_evidence":
+                    reason = "no_evidence"
                 return update
             except IncompleteSummaryOutput as error:
                 reason = error.category if error.category in _OUTPUT_MESSAGES else "abnormal_finish"

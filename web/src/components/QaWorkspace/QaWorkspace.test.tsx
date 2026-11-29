@@ -105,6 +105,14 @@ describe("QA workspace components", () => {
     expect(screen.queryByText("QA_SUMMARY_CONTEXT_CAPACITY")).not.toBeInTheDocument();
   });
 
+  it("explains that the selected documents did not provide usable summary content", () => {
+    const noEvidence: QaMessage = { ...failed, mode: "summary", safe_error_code: "QA_SUMMARY_NO_EVIDENCE" };
+    render(<MessageList messages={[noEvidence]} onSources={vi.fn()} onRetry={vi.fn()} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("选择有可读文本的文档新建对话。");
+    expect(screen.queryByRole("button", { name: "重试摘要" })).not.toBeInTheDocument();
+    expect(screen.queryByText("QA_SUMMARY_NO_EVIDENCE")).not.toBeInTheDocument();
+  });
+
   it("offers identifier-only answer and citation note actions only for completed answers", () => {
     const completed: QaMessage = {
       ...failed,

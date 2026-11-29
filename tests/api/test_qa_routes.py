@@ -484,7 +484,8 @@ def test_manual_summary_retry_enqueues_same_instruction_without_running_inline(q
     ).status_code == 409
 
 
-def test_summary_capacity_failure_is_visible_and_does_not_offer_retry(qa_parts):
+@pytest.mark.parametrize("code", ["QA_SUMMARY_CONTEXT_CAPACITY", "QA_SUMMARY_NO_EVIDENCE"])
+def test_summary_input_failure_is_visible_and_does_not_offer_retry(qa_parts, code):
     parts = qa_parts
     convo = create_conversation(parts)["conversation_id"]
     response = parts.client.post(
@@ -495,7 +496,6 @@ def test_summary_capacity_failure_is_visible_and_does_not_offer_retry(qa_parts):
     job = response.json()
     jobs = parts.services.qa_job_repository
     claimed = jobs.claim_next("capacity-test", lease_seconds=60)
-    code = "QA_SUMMARY_CONTEXT_CAPACITY"
     jobs.fail_or_retry(claimed.id, "capacity-test", code, None, retryable=False)
 
     status = parts.client.get(f"/api/v1/qa/jobs/{job['job_id']}").json()
