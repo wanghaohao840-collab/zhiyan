@@ -236,6 +236,10 @@ class QaWorkerPool:
                         mode="summary",
                         job_id=job.id,
                         attempt=attempt,
+                        document_names=tuple(
+                            (item.document_id, item.document_name)
+                            for item in conversation.documents
+                        ),
                     ),
                     progress_callback=self._progress_callback(worker_id, job, cancel),
                     cancel_event=cancel,

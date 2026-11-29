@@ -8,11 +8,12 @@ import itertools
 import json
 import os
 import re
+import unicodedata
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import ContextVar, copy_context
 from inspect import Parameter, signature
-from pathlib import Path
+from pathlib import Path, PurePath
 from threading import Event, RLock
 from typing import Any, Callable, Dict, List, Optional
 
@@ -1571,6 +1572,7 @@ class RAGTool(Tool):
                 and len(scope) > 1,
                 job_id=kwargs.get("summary_job_id"),
                 attempt=kwargs.get("summary_attempt"),
+                document_names=kwargs.get("summary_document_names"),
                 graph_mode=graph_mode,
                 graph_node_limit=graph_node_limit,
                 graph_relation_limit=graph_relation_limit,
@@ -2485,6 +2487,7 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
         use_summary_workflow: bool = False,
         job_id: str | None = None,
         attempt: int | None = None,
+        document_names: dict[str, str] | None = None,
         **search_kwargs,
     ) -> str:
         try:
@@ -2904,7 +2907,9 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
         }
         answer = state["answer"]
         if state["failures"]:
-            missing = "、".join(state["failures"])
+            missing = "、".join(self._summary_missing_document_labels(
+                document_ids, state["failures"], document_names,
+            ))
             answer += f"\n\n⚠️ 以下文档未纳入本次总结：{missing}"
         rendered = self._format_answer(
             answer,
@@ -2914,6 +2919,31 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
         )
         self._last_action_data = {**self._last_action_data, "success": True}
         return rendered
+
+    @staticmethod
+    def _summary_missing_document_labels(
+        document_ids: list[str],
+        failures: dict[str, str],
+        document_names: dict[str, str] | None,
+    ) -> list[str]:
+        if document_names is None:
+            return list(failures)
+
+        labels = []
+        for position, document_id in enumerate(document_ids, start=1):
+            raw_name = document_names.get(document_id) or ""
+            basename = PurePath(raw_name.replace("\\", "/")).name
+            printable = "".join(
+                char for char in basename if not unicodedata.category(char).startswith("C")
+            )
+            labels.append(" ".join(printable.split())[:300] or f"未命名文档（第 {position} 篇）")
+
+        occurrences = Counter(labels)
+        return [
+            f"{label}（第 {position} 篇）" if occurrences[label] > 1 else label
+            for position, (document_id, label) in enumerate(zip(document_ids, labels), start=1)
+            if document_id in failures
+        ]
 
     def _summary_error_is_retryable(self, error: Exception) -> bool:
         if isinstance(error, (RAGConnectionError, APIConnectionError, ConnectionError, TimeoutError)):

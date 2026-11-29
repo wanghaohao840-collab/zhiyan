@@ -1232,7 +1232,7 @@ def test_summary_reports_only_confirmed_capacity_failures(
         assert (answer.status, answer.safe_error_code) == (status, code)
         assert not answer.content and not answer.sources
     elif status == "completed":
-        assert "以下文档未纳入本次总结：doc-0" in answer.content
+        assert "以下文档未纳入本次总结：0.pdf" in answer.content
         assert {source.document_id for source in answer.sources} == {"doc-1"}
     capacity_stages = [
         record.qa_summary_stage for record in caplog.records
@@ -1250,6 +1250,41 @@ def test_summary_reports_only_confirmed_capacity_failures(
         assert counts == [(2, expected_mapped, 2 - expected_mapped)] * 2
     for value in ("PRIVATE_BUDGET_DETAIL", "PRIVATE_ERROR", "doc-0", "doc-1"):
         assert value not in caplog.text
+
+
+@pytest.mark.parametrize("enable", [False, True])
+def test_summary_labels_skipped_documents_from_its_conversation_scope(worker_parts, caplog, enable):
+    qa, jobs, _ = worker_parts
+    pipeline = SummaryPipeline(RuntimeError("PRIVATE_ERROR"), ids_with_errors=("doc-1", "doc-2"))
+    pool, registry, queued = start_multi_summary(worker_parts, pipeline, enable=enable, count=3)
+    pool.lease_seconds = 60
+    with connect(qa.db_path) as conn:
+        conn.executemany(
+            """
+            update qa_conversation_documents set document_name = ?
+            where conversation_id = ? and user_id = ? and document_id = ?
+            """,
+            [
+                (name, queued.job.conversation_id, OWNER, document_id)
+                for document_id, name in (
+                    ("doc-0", "shared-name.pdf"),
+                    ("doc-1", "C:\\PRIVATE_FOLDER\\shared-\u202ename.pdf"),
+                    ("doc-2", "\r\n\t"),
+                )
+            ],
+        )
+    with caplog.at_level("INFO", logger="hello_agents.tools.builtin.rag_summary_workflow"):
+        pool._run_job("test-worker", jobs.claim_next("test-worker", lease_seconds=60))
+
+    answer = qa.get_message(OWNER, queued.pending.assistant_message.id)
+    assert answer.status == "completed"
+    assert "以下文档未纳入本次总结：shared-name.pdf（第 2 篇）、未命名文档（第 3 篇）" in answer.content
+    assert {source.document_id for source in answer.sources} == {"doc-0"}
+    assert "PRIVATE_FOLDER" not in answer.content and "\u202e" not in answer.content
+    prompts = registry.runtime.rag_tool.llm.prompts
+    assert len(prompts) == 2
+    assert all("shared-name.pdf" not in prompt and "PRIVATE_FOLDER" not in prompt for prompt in prompts)
+    assert "shared-name.pdf" not in caplog.text and "PRIVATE_ERROR" not in caplog.text
 
 
 @pytest.mark.parametrize("enable", [False, True])

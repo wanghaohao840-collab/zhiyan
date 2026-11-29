@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import PurePath
 from typing import Any, Literal, Mapping, Protocol
 
@@ -17,6 +17,7 @@ class QaAnswerRequest:
     structured_output: bool = False
     job_id: str | None = None
     attempt: int | None = None
+    document_names: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,8 @@ class RagQaAnswerEngine:
         if request.mode == "summary" and request.job_id is not None:
             kwargs["summary_job_id"] = request.job_id
             kwargs["summary_attempt"] = request.attempt
+            if request.document_names:
+                kwargs["summary_document_names"] = dict(request.document_names)
 
         result = runtime.rag_tool.execute_result("ask", **kwargs)
         if not result.success:
