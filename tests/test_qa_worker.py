@@ -1183,6 +1183,8 @@ def test_summary_does_not_save_incomplete_model_output(
     ("all_maps", "failed", "QA_SUMMARY_CONTEXT_CAPACITY", 0),
     ("mixed_transient", "queued", "QA_RAG_TRANSIENT", 0),
     ("mixed_unknown", "failed", "QA_ENGINE_FAILED", 0),
+    ("empty_index", "failed", "QA_ENGINE_FAILED", 0),
+    ("empty_and_error", "failed", "QA_ENGINE_FAILED", 0),
     ("partial", "completed", None, 2),
     ("config", "failed", "QA_ENGINE_FAILED", 0),
 ])
@@ -1192,7 +1194,7 @@ def test_summary_reports_only_confirmed_capacity_failures(
     qa, jobs, _ = worker_parts
     pipeline = SummaryPipeline(
         TimeoutError("PRIVATE_PROVIDER") if scenario == "mixed_transient" else RuntimeError("PRIVATE_ERROR"),
-        ids_with_errors=("doc-1",) if scenario.startswith("mixed_") else (),
+        ids_with_errors=("doc-1",) if scenario in {"mixed_transient", "mixed_unknown", "empty_and_error"} else (),
     )
     pool, registry, queued = start_multi_summary(worker_parts, pipeline, enable=enable)
     tool = registry.runtime.rag_tool
@@ -1207,6 +1209,15 @@ def test_summary_reports_only_confirmed_capacity_failures(
         return 4096
 
     monkeypatch.setattr(tool, "_context_budget", budget)
+    if scenario in {"empty_index", "empty_and_error"}:
+        read = pipeline.get_document_summary_context
+
+        def read_index(document_id, limit):
+            if scenario == "empty_index" or document_id == "doc-0":
+                return []
+            return read(document_id, limit)
+
+        monkeypatch.setattr(pipeline, "get_document_summary_context", read_index)
     if scenario == "config":
         monkeypatch.setenv("SUMMARY_MAP_MAX_OUTPUT_TOKENS", "invalid")
     claimed = jobs.claim_next("test-worker", lease_seconds=60)
@@ -1229,7 +1240,16 @@ def test_summary_reports_only_confirmed_capacity_failures(
     ]
     expected_stages = {"reduce": ["reduce"], "all_maps": ["collect"]}
     assert capacity_stages == expected_stages.get(scenario, [])
-    assert "PRIVATE_BUDGET_DETAIL" not in caplog.text
+    if scenario != "config":
+        counts = [
+            (record.qa_summary_documents, record.qa_summary_mapped, record.qa_summary_failed)
+            for record in caplog.records
+            if getattr(record, "qa_summary_stage", None) in {"map_documents", "collect"}
+        ]
+        expected_mapped = {"reduce": 2, "partial": 1}.get(scenario, 0)
+        assert counts == [(2, expected_mapped, 2 - expected_mapped)] * 2
+    for value in ("PRIVATE_BUDGET_DETAIL", "PRIVATE_ERROR", "doc-0", "doc-1"):
+        assert value not in caplog.text
 
 
 @pytest.mark.parametrize("enable", [False, True])

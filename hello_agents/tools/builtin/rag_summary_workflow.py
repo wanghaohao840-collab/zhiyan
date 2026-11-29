@@ -152,6 +152,7 @@ def run_summary_workflow(
                         if item["status"] == "ok"
                     ]
                     failed = document_count - len(mapped)
+                mapped_count = len(mapped)
                 cache_hits = sum(bool(item.get("cache_hit")) for item in mapped)
                 issues = {
                     key: update["output_issues"][key]
@@ -174,7 +175,7 @@ def run_summary_workflow(
                     reason,
                     issues,
                     document_count,
-                    len(mapped),
+                    mapped_count,
                     failed,
                     cache_hits,
                     update.get("truncated", False),
@@ -187,6 +188,9 @@ def run_summary_workflow(
                         "qa_summary_attempt": safe_attempt,
                         "qa_summary_engine": engine,
                         "qa_summary_reason": reason,
+                        "qa_summary_documents": document_count,
+                        "qa_summary_mapped": mapped_count,
+                        "qa_summary_failed": failed,
                         "qa_summary_output_issues": issues,
                         "qa_summary_invalid_citations": invalid_citations,
                     },

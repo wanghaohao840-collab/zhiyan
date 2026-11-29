@@ -2745,20 +2745,22 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
                         item["error"] if item else failures[doc_id]
                     )
 
-            if not mapped:
-                if state["capacity_failures"] == total_documents:
-                    return {"error": self._capacity_error(), "error_category": "context_capacity"}
-                details = "\n".join(
-                    f"- {doc_id}: {reason}" for doc_id, reason in ordered_failures.items()
-                )
-                return {"error": f"🔍 所选文档没有可用于联合总结的内容\n{details}"}
-
             # Shared entities can contain evidence from documents whose maps failed.
-            return {
+            collected: SummaryState = {
                 "mapped": mapped,
                 "failures": ordered_failures,
                 "shared_graph_contexts": [] if ordered_failures else state["shared_graph_contexts"],
             }
+            if not mapped:
+                if state["capacity_failures"] == total_documents:
+                    collected["error"] = self._capacity_error()
+                    collected["error_category"] = "context_capacity"
+                else:
+                    details = "\n".join(
+                        f"- {doc_id}: {reason}" for doc_id, reason in ordered_failures.items()
+                    )
+                    collected["error"] = f"🔍 所选文档没有可用于联合总结的内容\n{details}"
+            return collected
 
         def reduce(state: SummaryState) -> SummaryState:
             check_cancelled()
