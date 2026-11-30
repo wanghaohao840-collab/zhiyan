@@ -8,8 +8,10 @@ import itertools
 import json
 import os
 import re
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import ContextVar, copy_context
+from inspect import Parameter, signature
 from pathlib import Path
 from threading import Event, RLock
 from typing import Dict, Any, List, Optional
@@ -50,7 +52,6 @@ from hello_agents.tools.builtin.rag_context import (
     ANSWER_OUTPUT_TOKEN_RESERVE,
     COMPARE_BASE_CHUNKS_PER_DOC,
     COMPARE_EXTRA_CHUNKS_PER_DOC,
-    DOCUMENT_SUMMARY_OUTPUT_TOKEN_RESERVE,
     MAX_SELECTED_DOCUMENTS,
     MIN_TRUNCATED_CHARS,
     SUMMARY_MAX_WORKERS,
@@ -59,6 +60,7 @@ from hello_agents.tools.builtin.rag_context import (
     context_budget,
     estimate_tokens,
     fit_context,
+    summary_output_tokens,
 )
 from hello_agents.tools.builtin.rag_compare import (
     parse_structured_comparison,
@@ -66,16 +68,20 @@ from hello_agents.tools.builtin.rag_compare import (
 )
 
 from hello_agents.tools.builtin.rag_summary_workflow import (
+    IncompleteSummaryOutput,
     SummaryCancelled,
+    SummaryCapacityError,
     SummaryProgressAborted,
     SummaryState,
     run_summary_workflow,
+    verify_summary_citations,
 )
 
 
 QA_CITATION_REQUIREMENT = (
     "只能基于资料回答。将资料中的方括号引用原样放在有依据的陈述之后，例如 [S-abc123]。"
 )
+GRAPH_CONTEXT_HEADING = "图谱上下文（仅作为补充证据）："
 
 
 class RAGTool(Tool):
@@ -190,6 +196,9 @@ class RAGTool(Tool):
         query: str,
         limit: int,
         results: List[Dict[str, Any]],
+        max_output_tokens: int,
+        input_budget: int,
+        model_id: str,
         graph_mode: str = "off",
         graph_context: Optional[Dict[str, Any]] = None,
     ) -> str:
@@ -211,6 +220,9 @@ class RAGTool(Tool):
             "query": str(query),
             "limit": int(limit),
             "prompt_version": self.SUMMARY_CACHE_PROMPT_VERSION,
+            "max_output_tokens": max_output_tokens,
+            "input_budget": input_budget,
+            "model_id": model_id,
             "revision": revision_parts,
             "graph_mode": str(graph_mode),
             "graph_context": graph_context or {},
@@ -539,6 +551,10 @@ class RAGTool(Tool):
     def _classify_action_failure(
         failure: BaseException | None, action: str
     ) -> tuple[str, bool]:
+        if isinstance(failure, IncompleteSummaryOutput):
+            return "QA_SUMMARY_INCOMPLETE", False
+        if isinstance(failure, SummaryCapacityError):
+            return "QA_SUMMARY_CONTEXT_CAPACITY", False
         if isinstance(failure, RAGConnectionError):
             return "rag_connection", True
         if isinstance(failure, RAGAuthenticationError):
@@ -1609,6 +1625,8 @@ class RAGTool(Tool):
                 cancel_event=kwargs.get("cancel_event"),
                 use_summary_workflow=bool(kwargs.get("use_summary_workflow"))
                 and len(scope) > 1,
+                job_id=kwargs.get("summary_job_id"),
+                attempt=kwargs.get("summary_attempt"),
                 graph_mode=graph_mode,
                 graph_node_limit=graph_node_limit,
                 graph_relation_limit=graph_relation_limit,
@@ -2033,7 +2051,14 @@ class RAGTool(Tool):
     ) -> str:
         if not contexts:
             return ""
-        blocks = ["图谱上下文（仅作为补充证据）："]
+        entries = self._graph_context_entries(contexts)
+        return "\n".join([GRAPH_CONTEXT_HEADING, *(line for _, line in entries)])
+
+    def _graph_context_entries(
+        self,
+        contexts: List[Dict[str, Any]],
+    ) -> list[tuple[str, str]]:
+        entries = []
         for context in contexts:
             document_id = str(context.get("document_id") or "")
             if context.get("kind") == "cross_document":
@@ -2061,11 +2086,12 @@ class RAGTool(Tool):
                         for member in entity.get("members") or []
                         if member.get("document_id")
                     )
-                    blocks.append(
+                    line = (
                         f"[{citation}] cross-document entity | {scope_label} | "
                         f"{entity.get('entity_type') or entity.get('type')}: "
                         f"{entity.get('name') or graph_id} | members: {members}"
                     )
+                    entries.append((citation, line))
                 continue
             entity_names = {
                 str(entity.get("id")): (
@@ -2083,10 +2109,11 @@ class RAGTool(Tool):
                     "entity",
                     graph_id,
                 )
-                blocks.append(
+                line = (
                     f"[{citation}] 文档 {document_id} | "
                     f"{entity.get('type')}: {entity_names.get(graph_id)}"
                 )
+                entries.append((citation, line))
             for relation in context.get("relations") or []:
                 relation_id = "|".join(
                     str(relation.get(key) or "")
@@ -2109,8 +2136,8 @@ class RAGTool(Tool):
                 )
                 if evidence:
                     line += f" | evidence: {str(evidence)[:240]}"
-                blocks.append(line)
-        return "\n".join(blocks)
+                entries.append((citation, line))
+        return entries
 
     def _append_graph_context(
         self,
@@ -2119,23 +2146,57 @@ class RAGTool(Tool):
         *,
         token_budget: int,
     ) -> str:
+        combined, _ = self._fit_graph_context(
+            context, graph_text, graph_text.splitlines(), token_budget=token_budget
+        )
+        return combined
+
+    def _fit_graph_context(
+        self,
+        context: str,
+        graph_text: str,
+        lines: list[str],
+        *,
+        token_budget: int,
+    ) -> tuple[str, int]:
         if not graph_text:
-            return context
+            return context, 0
         prefix = f"{context}\n\n{graph_text}"
         if estimate_tokens(self.llm, prefix) <= token_budget:
-            return prefix
-        lines = graph_text.splitlines()
+            return prefix, len(lines)
         fitted = []
         for line in lines:
             candidate = f"{context}\n\n" + "\n".join(fitted + [line])
             if estimate_tokens(self.llm, candidate) > token_budget:
                 break
             fitted.append(line)
-        return (
-            f"{context}\n\n" + "\n".join(fitted)
-            if fitted
-            else context
+        if not fitted:
+            return context, 0
+        return f"{context}\n\n" + "\n".join(fitted), len(fitted)
+
+    def _append_graph_context_with_sources(
+        self,
+        context: str,
+        contexts: List[Dict[str, Any]],
+        *,
+        token_budget: int,
+    ) -> tuple[str, List[Dict[str, Any]]]:
+        """Keep each summary evidence entry and its citation together."""
+        entries = self._graph_context_entries(contexts)
+        if not entries:
+            return context, []
+        lines = [GRAPH_CONTEXT_HEADING, *(line for _, line in entries)]
+        combined, fitted_count = self._fit_graph_context(
+            context, "\n".join(lines), lines, token_budget=token_budget
         )
+        if fitted_count <= 1:
+            return context, []
+        included = {citation for citation, _ in entries[:fitted_count - 1]}
+        sources = [
+            source for source in self._graph_sources(contexts)
+            if source["citation_id"] in included
+        ]
+        return combined, sources
 
     def _format_graph_sources(
         self,
@@ -2203,9 +2264,14 @@ class RAGTool(Tool):
         return "".join(pieces)
 
     def _generate(
-        self, prompt: str, *, strict: bool = False, max_tokens: int | None = None
+        self,
+        prompt: str,
+        *,
+        strict: bool = False,
+        max_tokens: int | None = None,
+        summary_max_tokens: int | None = None,
+        summary_model: str | None = None,
     ) -> str:
-        kwargs = {"max_tokens": max_tokens} if max_tokens is not None else {}
         capacity_markers = (
             "context length",
             "context window",
@@ -2216,11 +2282,26 @@ class RAGTool(Tool):
             "上下文长度",
             "上下文超限",
         )
+        model_kwargs = {"model": summary_model} if summary_model is not None else {}
         try:
-            if strict and isinstance(self.llm, HelloAgentsLLM):
-                answer = self.llm.generate(prompt, strict=True, **kwargs)
+            generate_with_metadata = getattr(self.llm, "generate_with_metadata", None)
+            if summary_max_tokens is not None and callable(generate_with_metadata):
+                completion = generate_with_metadata(
+                    prompt, max_tokens=summary_max_tokens, strict=strict, **model_kwargs
+                )
+                if completion.finish_reason == "length":
+                    raise IncompleteSummaryOutput("output_truncated")
+                if completion.finish_reason in ("content_filter", "safety", "recitation", "blocked"):
+                    raise IncompleteSummaryOutput("safety_blocked")
+                if completion.finish_reason not in (None, "", "stop"):
+                    raise IncompleteSummaryOutput("abnormal_finish")
+                answer = completion.text
             else:
-                answer = self.llm.generate(prompt, **kwargs)
+                if max_tokens is not None:
+                    model_kwargs["max_tokens"] = max_tokens
+                if strict and isinstance(self.llm, HelloAgentsLLM):
+                    model_kwargs["strict"] = True
+                answer = self.llm.generate(prompt, **model_kwargs)
         except Exception as error:
             if getattr(error, "status_code", None) == 400 and any(
                 marker in str(error).lower() for marker in capacity_markers
@@ -2233,10 +2314,14 @@ class RAGTool(Tool):
             raise ContextCapacityError("provider rejected the prompt as too large")
         return answer
 
-    def _generate_summary(self, prompt: str, *, strict: bool) -> str:
-        answer = self._generate(prompt, strict=strict)
+    def _generate_summary(
+        self, prompt: str, *, max_tokens: int, strict: bool, model: str | None
+    ) -> str:
+        answer = self._generate(
+            prompt, strict=strict, summary_max_tokens=max_tokens, summary_model=model
+        )
         if not answer.strip() or answer.startswith(("[LLM调用失败]", "[LLM未配置]")):
-            raise RAGOperationError("模型未返回可用内容", retryable=False)
+            raise IncompleteSummaryOutput("empty_output")
         return answer
 
     def _format_answer(
@@ -2497,6 +2582,31 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
             graph_sources=graph_sources,
         )
 
+    def _configured_summary_model(self) -> str | None:
+        model = os.getenv("SUMMARY_MODEL_ID", "").strip()
+        if not model:
+            return None
+        if any(ord(character) < 32 or ord(character) == 127 for character in model):
+            raise RAGConfigError("SUMMARY_MODEL_ID 含有控制字符")
+
+        generate = getattr(self.llm, "generate_with_metadata", None)
+        if not callable(generate):
+            generate = self.llm.generate
+        try:
+            parameters = signature(generate).parameters.values()
+        except (TypeError, ValueError):
+            raise RAGConfigError("当前模型客户端不支持为联合总结指定模型") from None
+        if not any(
+            parameter.kind == Parameter.VAR_KEYWORD
+            or (
+                parameter.name == "model"
+                and parameter.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+            )
+            for parameter in parameters
+        ):
+            raise RAGConfigError("当前模型客户端不支持为联合总结指定模型")
+        return model
+
     def _ask_multi_summary(
         self,
         pipeline,
@@ -2510,8 +2620,17 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
         graph_relation_limit: int = 16,
         use_summary_workflow: bool = False,
         stage_callback: Any = None,
+        job_id: str | None = None,
+        attempt: int | None = None,
         **search_kwargs,
     ) -> str:
+        try:
+            map_max_tokens = summary_output_tokens("map")
+            reduce_max_tokens = summary_output_tokens("reduce")
+        except ContextCapacityError as error:
+            raise RAGConfigError(str(error)) from None
+        summary_model = self._configured_summary_model()
+        effective_model = summary_model or str(getattr(self.llm, "model", "") or "")
         total_documents = len(document_ids)
         work_aborted = Event()
 
@@ -2599,6 +2718,13 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
                 }
 
             check_cancelled()
+            prompt = f"""请仅根据以下资料总结文档 {doc_id}。
+优先提取可直接回答用户问题的事实和规则。用简短要点呈现，每项保留稳定引用 ID，不逐条罗列无关或缺失内容。
+
+用户问题：{query}
+资料：
+"""
+            budget = self._context_budget(prompt, output_reserve=map_max_tokens)
             cache_key = self._summary_cache_key(
                 pipeline=pipeline,
                 document_id=doc_id,
@@ -2607,6 +2733,9 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
                 results=doc_results,
                 graph_mode=graph_mode,
                 graph_context=graph_context_by_document.get(doc_id),
+                max_output_tokens=map_max_tokens,
+                input_budget=budget,
+                model_id=effective_model,
             )
             cached = self._get_cached_document_summary(cache_key)
             if cached is not None:
@@ -2621,10 +2750,6 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
                 # evidence ahead of equally ranked page samples.
                 item["score"] = lexical_overlap_score(query, item["content"])
 
-            budget = self._context_budget(
-                f"单篇摘要\n文档ID：{doc_id}\n问题：{query}",
-                output_reserve=DOCUMENT_SUMMARY_OUTPUT_TOKEN_RESERVE,
-            )
             context, sources, truncated = self._build_context(
                 prepared, token_budget=budget, return_details=True
             )
@@ -2634,26 +2759,23 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
                 if document_graph_context is not None
                 else []
             )
-            context = self._append_graph_context(
+            context, graph_sources = self._append_graph_context_with_sources(
                 context,
-                self._format_graph_context(document_graph_contexts),
+                document_graph_contexts,
                 token_budget=budget,
             )
-            graph_sources = self._graph_sources(document_graph_contexts)
             check_cancelled()
             if stage_callback is not None:
                 stage_callback("generating", None)
             summary = self._generate_summary(
-                f"""请仅根据以下资料总结文档 {doc_id}。
-优先提取可直接回答用户问题的事实和规则。用简短要点呈现，每项保留稳定引用 ID，不逐条罗列无关或缺失内容。
-
-用户问题：{query}
-资料：
-{context}
-""",
+                f"{prompt}{context}\n",
+                max_tokens=map_max_tokens,
                 strict=use_summary_workflow,
+                model=summary_model,
             )
             check_cancelled()
+            source_refs = [source["citation_id"] for source in sources + graph_sources]
+            summary, invalid_citations = verify_summary_citations(summary, set(source_refs))
             first_metadata = sources[0].get("metadata", {}) or {}
             mapped_result = {
                 "document_id": doc_id,
@@ -2664,10 +2786,8 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
                 ),
                 "status": "ok",
                 "summary": summary,
-                "source_refs": (
-                    [source["citation_id"] for source in sources]
-                    + [source["citation_id"] for source in graph_sources]
-                ),
+                "source_refs": source_refs,
+                "invalid_citations": invalid_citations,
                 "sources": sources,
                 "graph_sources": graph_sources,
                 "truncated": truncated,
@@ -2681,6 +2801,9 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
             completed = {}
             failures = {}
             retryable = False
+            output_issues: Counter[str] = Counter()
+            invalid_citations = 0
+            capacity_failures = 0
             remaining = iter(document_ids)
             worker_count = min(SUMMARY_MAX_WORKERS, total_documents)
             executor = ThreadPoolExecutor(max_workers=worker_count)
@@ -2704,11 +2827,18 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
                     for future in done:
                         doc_id = pending.pop(future)
                         try:
-                            completed[doc_id] = future.result()
+                            item = future.result()
+                            completed[doc_id] = item
+                            invalid_citations += item.get("invalid_citations", 0)
                         except (SummaryCancelled, SummaryProgressAborted):
                             raise
+                        except IncompleteSummaryOutput as error:
+                            failures[doc_id] = str(error)
+                            output_issues[error.category] += 1
+                            invalid_citations += error.invalid_citations
                         except ContextCapacityError:
                             failures[doc_id] = "单篇摘要超出当前模型容量"
+                            capacity_failures += 1
                         except Exception as error:
                             failures[doc_id] = "单篇摘要失败"
                             retryable |= self._summary_error_is_retryable(error)
@@ -2721,7 +2851,15 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
                 executor.shutdown(wait=True, cancel_futures=True)
                 work_aborted.clear()
 
-            return {"completed": completed, "failures": failures, "retryable": retryable}
+            return {
+                "completed": completed,
+                "failures": failures,
+                "retryable": retryable,
+                "incomplete_output": bool(output_issues),
+                "output_issues": dict(output_issues),
+                "invalid_citations": invalid_citations,
+                "capacity_failures": capacity_failures,
+            }
 
         def collect(state: SummaryState) -> SummaryState:
             check_cancelled()
@@ -2738,12 +2876,19 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
                     )
 
             if not mapped:
+                if state["capacity_failures"] == total_documents:
+                    return {"error": self._capacity_error(), "error_category": "context_capacity"}
                 details = "\n".join(
                     f"- {doc_id}: {reason}" for doc_id, reason in ordered_failures.items()
                 )
                 return {"error": f"🔍 所选文档没有可用于联合总结的内容\n{details}"}
 
-            return {"mapped": mapped, "failures": ordered_failures}
+            # Shared entities can contain evidence from documents whose maps failed.
+            return {
+                "mapped": mapped,
+                "failures": ordered_failures,
+                "shared_graph_contexts": [] if ordered_failures else state["shared_graph_contexts"],
+            }
 
         def reduce(state: SummaryState) -> SummaryState:
             check_cancelled()
@@ -2762,22 +2907,6 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
                         "summary": str(item["summary"]),
                     }
                 )
-            try:
-                reduce_budget = self._context_budget(
-                    f"联合总结\n问题：{query}\n缺失：{missing_text}"
-                )
-                summary_context, reduce_truncated = self._fit_summary_context(
-                    summary_parts, reduce_budget
-                )
-                summary_context = self._append_graph_context(
-                    summary_context,
-                    self._format_graph_context(shared_graph_contexts),
-                    token_budget=reduce_budget,
-                )
-            except ContextCapacityError:
-                return {"error": self._capacity_error(), "retryable": False}
-            emit_progress("reducing", total_documents)
-
             prompt = f"""请只基于下列“单篇文档摘要”进行联合总结，不要使用或推测原文。
 
 用户问题：
@@ -2800,22 +2929,58 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
 3. 不得创造引用 ID。
 
 单篇文档摘要：
-{summary_context}
-
-请给出联合总结：
 """
+            suffix = "\n\n请给出联合总结：\n"
             try:
-                answer = self._generate_summary(prompt, strict=use_summary_workflow)
+                reduce_budget = self._context_budget(
+                    prompt + suffix, output_reserve=reduce_max_tokens
+                )
+                summary_context, reduce_truncated = self._fit_summary_context(
+                    summary_parts, reduce_budget
+                )
+                summary_context, shared_graph_sources = self._append_graph_context_with_sources(
+                    summary_context,
+                    shared_graph_contexts,
+                    token_budget=reduce_budget,
+                )
             except ContextCapacityError:
-                return {"error": self._capacity_error(), "retryable": False}
+                return {
+                    "error": self._capacity_error(),
+                    "retryable": False,
+                    "incomplete_output": False,
+                    "error_category": "context_capacity",
+                }
+            emit_progress("reducing", total_documents)
+
+            try:
+                answer = self._generate_summary(
+                    prompt + summary_context + suffix,
+                    max_tokens=reduce_max_tokens,
+                    strict=use_summary_workflow,
+                    model=summary_model,
+                )
+            except ContextCapacityError:
+                return {
+                    "error": self._capacity_error(),
+                    "retryable": False,
+                    "incomplete_output": False,
+                    "error_category": "context_capacity",
+                }
+            except (IncompleteSummaryOutput, SummaryCancelled, SummaryProgressAborted):
+                raise
             except Exception as error:
                 raise RAGOperationError(
                     "联合总结生成失败",
                     retryable=self._summary_error_is_retryable(error),
                 ) from None
+            allowed_ids = {ref for item in mapped for ref in item["source_refs"]}
+            allowed_ids.update(source["citation_id"] for source in shared_graph_sources)
+            answer, invalid_citations = verify_summary_citations(answer, allowed_ids)
             emit_progress("completed", total_documents)
             return {
                 "answer": answer,
+                "shared_graph_sources": shared_graph_sources,
+                "invalid_citations": state["invalid_citations"] + invalid_citations,
                 "truncated": reduce_truncated or any(item["truncated"] for item in mapped),
             }
 
@@ -2827,6 +2992,8 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
                 reduce,
                 use_langgraph=use_summary_workflow,
                 document_count=total_documents,
+                job_id=job_id,
+                attempt=attempt,
             )
             check_cancelled()
         except SummaryCancelled:
@@ -2836,14 +3003,18 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
 
         if "error" in state:
             self._last_action_data = {"success": False}
-            self._last_action_error = RAGOperationError(
-                "联合总结无法完成", retryable=state.get("retryable", False)
-            )
+            retryable = state.get("retryable", False)
+            if state.get("error_category") == "context_capacity":
+                self._last_action_error = SummaryCapacityError("所选文档超出摘要容量限制")
+            elif state.get("incomplete_output", False) and not retryable:
+                self._last_action_error = IncompleteSummaryOutput("empty_output")
+            else:
+                self._last_action_error = RAGOperationError("联合总结无法完成", retryable=retryable)
             return state["error"]
 
         # The structured result is projected in the tool caller's context.
         mapped = state["mapped"]
-        shared_graph_sources = self._graph_sources(state["shared_graph_contexts"])
+        shared_graph_sources = state["shared_graph_sources"]
         all_sources = [source for item in mapped for source in item["sources"]]
         all_graph_sources = shared_graph_sources + [
             source for item in mapped for source in item.get("graph_sources", [])
@@ -2853,8 +3024,9 @@ citations 可以使用向量资料的 S-* ID 或图谱资料的 G-* ID。
             "summary_documents": len(mapped),
             "summary_cache_hits": cache_hits,
             "summary_cache_misses": len(mapped) - cache_hits,
+            "summary_invalid_citations": state["invalid_citations"],
             "graph_mode": graph_mode,
-            "graph_documents": list(document_ids),
+            "graph_documents": [item["document_id"] for item in mapped],
             "graph_context_count": len(all_graph_sources),
         }
         answer = state["answer"]

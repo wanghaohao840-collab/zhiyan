@@ -109,6 +109,42 @@ function noteDraftHref(kind: "qa_answer" | "qa_citation", messageId: string, cit
   return `/notes?${params.toString()}`;
 }
 
+const SUMMARY_RETRYABLE_CODES = new Set([
+  "QA_ENGINE_UNAVAILABLE", "QA_RAG_CONNECTION", "QA_RAG_TRANSIENT",
+  "RAG_CONNECTION_FAILED", "RAG_EMBEDDING_FAILED", "RAG_OPERATION_FAILED",
+  "RAG_COLLECTION_FAILED",
+]);
+const SUMMARY_CAPACITY_CODE = "QA_SUMMARY_CONTEXT_CAPACITY";
+
+function MessageFailure({ message, busy, alreadyRetried, onRetry }: {
+  message: QaMessage;
+  busy?: boolean;
+  alreadyRetried: boolean;
+  onRetry: (message: QaMessage) => void;
+}) {
+  const code = message.safe_error_code ?? "QA_OPERATION_FAILED";
+  const isSummary = message.mode === "summary";
+  if (isSummary && code === SUMMARY_CAPACITY_CODE) {
+    return <div className="qa-message__failure" role="alert">
+      <span>所选文档超出摘要容量限制。请用更少或更短的文档新建对话，再生成摘要。</span>
+    </div>;
+  }
+  const incomplete = isSummary && code === "QA_SUMMARY_INCOMPLETE";
+  const canRetry = !isSummary || (!alreadyRetried && (
+    SUMMARY_RETRYABLE_CODES.has(code) || (incomplete && !message.retry_of_message_id)
+  ));
+  return <div className="qa-message__failure" role="alert">
+    <span>{incomplete ? "模型没有生成完整摘要。" : code}</span>
+    {canRetry
+      ? <Button hierarchy="secondary" disabled={busy} onClick={() => onRetry(message)}>
+        {isSummary ? "重试摘要" : "重试回答"}
+      </Button>
+      : <span>{alreadyRetried
+        ? "已发起重试，请查看后续摘要。"
+        : incomplete ? "可选择更少的文档，再生成摘要。" : "可使用页面上方的「生成摘要」重新发起。"}</span>}
+  </div>;
+}
+
 type StepState = "done" | "active" | "idle" | "error";
 
 interface ProgressStepItem {
@@ -235,6 +271,7 @@ export function MessageList({
   const stickToBottomRef = useRef(true);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
 
+  const retriedIds = new Set(messages.map((message) => message.retry_of_message_id));
   const displayMessages = messages.map((message) =>
     message.message_id === liveAnswer?.messageId && message.status === "pending" && liveAnswer.content
       ? { ...message, content: liveAnswer.content, sources: liveAnswer.sources }
@@ -350,12 +387,7 @@ export function MessageList({
                 />
               ) : null}
               {message.status === "failed" ? (
-                <div className="qa-message__failure" role="alert">
-                  <span>{message.safe_error_code ?? "QA_OPERATION_FAILED"}</span>
-                  <Button hierarchy="secondary" disabled={busy} onClick={() => onRetry(message)}>
-                    重试回答
-                  </Button>
-                </div>
+                <MessageFailure message={message} busy={busy} alreadyRetried={retriedIds.has(message.message_id)} onRetry={onRetry} />
               ) : null}
               {message.role === "assistant" && message.sources.length ? (
                 <div className="qa-citation-bar" aria-label="来源引用">
@@ -617,6 +649,9 @@ export function SourcePanel({
 export function SummaryStatus({ job, onCancel }: { job?: QaJob; onCancel: () => void }) {
   if (!job) return null;
   const active = job.status === "queued" || job.status === "running";
+  const statusDetail = job.safe_error_code === SUMMARY_CAPACITY_CODE
+    ? "文档超出摘要容量"
+    : `${job.stage} · ${job.progress}%${job.safe_error_code ? ` · ${job.safe_error_code}` : ""}`;
   return (
     <section className="qa-summary-status" data-status={job.status} aria-live="polite">
       <div className="qa-summary-status__head">
@@ -631,7 +666,7 @@ export function SummaryStatus({ job, onCancel }: { job?: QaJob; onCancel: () => 
                 : "失败"}
         </strong>
         <span className="tabular-nums">
-          {job.stage} · {job.progress}%{job.safe_error_code ? ` · ${job.safe_error_code}` : ""}
+          {statusDetail}
         </span>
       </div>
       <QaStepTrack steps={buildSummarySteps(job)} ariaLabel="摘要任务阶段" />

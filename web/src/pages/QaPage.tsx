@@ -171,6 +171,29 @@ export function QaPage() {
     setSourceTrigger(trigger);
     if (window.innerWidth < 1200) setSourceOpen(true);
   }
+  function retryMessage(item: QaMessage) {
+    const request = {
+      messageId: item.message_id,
+      conversationId: item.conversation_id,
+      clientRequestId: newClientRequestId(),
+    };
+    if (item.mode === "summary") {
+      mutations.retrySummary.mutate(request, {
+        onSuccess: (job) => setStartedSummary({
+          conversationId: job.conversation_id,
+          jobId: job.job_id,
+        }),
+      });
+      return;
+    }
+    mutations.retry.mutate({ ...request, stream: typeof EventSource === "function" }, {
+      onSuccess: (created) => {
+        if (created.status === "pending") {
+          setStreamingTarget({ conversationId: created.conversation_id, messageId: created.message_id });
+        }
+      },
+    });
+  }
 
   if (capabilities.isPending)
     return (
@@ -196,18 +219,13 @@ export function QaPage() {
   const currentMessages = messages.items;
   const currentJob = job.data ?? activeSummary.data?.job ?? undefined;
   const summaryActive = currentJob?.status === "queued" || currentJob?.status === "running";
-  const busy =
-    mutations.ask.isPending ||
-    mutations.summarize.isPending ||
-    currentMessages.some((item) => item.status === "pending") ||
-    summaryActive;
-  const queryError =
-    conversations.error ?? conversation.error ?? messages.error ?? activeSummary.error;
-  const actionError =
-    mutations.ask.error ??
-    mutations.retry.error ??
-    mutations.summarize.error ??
-    mutations.cancel.error;
+  const busy = mutations.ask.isPending
+    || mutations.summarize.isPending
+    || mutations.retrySummary.isPending
+    || currentMessages.some((item) => item.status === "pending")
+    || summaryActive;
+  const queryError = conversations.error ?? conversation.error ?? messages.error ?? activeSummary.error;
+  const actionError = mutations.ask.error ?? mutations.retry.error ?? mutations.retrySummary.error ?? mutations.summarize.error ?? mutations.cancel.error;
   const deletionActive = deletion.data?.status === "queued" || deletion.data?.status === "running";
   const boundDocs = conversation.data?.documents ?? [];
   const workspaceStyle = {
@@ -342,26 +360,7 @@ export function QaPage() {
                   liveAnswer={liveAnswer}
                   activeCitationId={activeCitationId}
                   onSources={showSources}
-                  onRetry={(item) =>
-                    mutations.retry.mutate(
-                      {
-                        messageId: item.message_id,
-                        conversationId: item.conversation_id,
-                        clientRequestId: newClientRequestId(),
-                        stream: typeof EventSource === "function",
-                      },
-                      {
-                        onSuccess: (created) => {
-                          if (created.status === "pending") {
-                            setStreamingTarget({
-                              conversationId: created.conversation_id,
-                              messageId: created.message_id,
-                            });
-                          }
-                        },
-                      },
-                    )
-                  }
+                  onRetry={retryMessage}
                   busy={busy}
                   hasOlder={Boolean(messages.hasNextPage)}
                   loadingOlder={messages.isFetchingNextPage}

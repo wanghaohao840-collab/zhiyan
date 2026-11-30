@@ -5,7 +5,9 @@ import time
 import unittest
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
+from app.qa_answer_engine import QaAnswerRequest, RagQaAnswerEngine
 from hello_agents.memory.rag.pipeline import SimpleRAGPipeline
 from hello_agents.tools.builtin.rag_tool import RAGTool
 
@@ -565,6 +567,69 @@ class RAGToolMultiDocumentTests(unittest.TestCase):
             )
         )
 
+    def test_summary_graph_references_follow_the_stage_input_budget(self):
+        for use_langgraph in (False, True):
+            with self.subTest(langgraph=use_langgraph):
+                tool = self.make_tool()
+                graph = FakeGraphContextService()
+                graph.entity_names["doc-1"] = "long-map-" + "x" * 600
+                tool.graph_service = graph
+                cross = graph.get_cross_document_entities
+
+                def shared_entities(document_ids, query, **kwargs):
+                    response = cross(document_ids, query, **kwargs)
+                    first = response["data"]["entities"][0]
+                    response["data"]["entities"].append({
+                        **first, "canonical_id": "canonical-long", "name": "long-reduce-" + "x" * 600,
+                    })
+                    return response
+
+                graph.get_cross_document_entities = shared_entities
+                map_budget = 280
+
+                def budget(prompt, **kwargs):
+                    return 350 if "单篇文档摘要：" in prompt else map_budget
+
+                tool._context_budget = budget
+                map_hidden = tool._graph_citation_id("doc-1", "entity", "doc-1:concept:alpha")
+                map_visible = tool._graph_citation_id("doc-2", "entity", "doc-2:concept:alpha")
+                shared_hidden = tool._graph_citation_id("doc-1|doc-2", "canonical_entity", "canonical-long")
+                shared_visible = tool._graph_citation_id("doc-1|doc-2", "canonical_entity", "canonical-alpha")
+                request = QaAnswerRequest(
+                    f"summary graph [{map_hidden}] [{shared_hidden}]", "", ("doc-1", "doc-2"), "summary"
+                )
+                engine = RagQaAnswerEngine(enable_summary_workflow=use_langgraph)
+                runtime = SimpleNamespace(rag_tool=tool)
+
+                first = engine.answer(runtime, request)
+                self.assertEqual(
+                    {source.citation_id for source in first.graph_sources}, {map_visible, shared_visible}
+                )
+                self.assertNotIn(map_hidden, first.answer)
+                self.assertNotIn(shared_hidden, first.answer)
+                first_map = next(prompt for prompt in tool.llm.prompts if prompt.startswith("请仅根据以下资料总结文档 doc-1。"))
+                self.assertNotIn("图谱上下文", first_map)
+                reduce_context = tool.llm.prompts[-1].split("单篇文档摘要：", 1)[1]
+                self.assertIn(shared_visible, reduce_context)
+                self.assertIn(map_visible, reduce_context)
+                self.assertNotIn(map_hidden, reduce_context)
+                self.assertNotIn(shared_hidden, reduce_context)
+
+                cached = engine.answer(runtime, request)
+                self.assertEqual(cached.graph_sources, first.graph_sources)
+                self.assertEqual(tool._last_action_data["summary_cache_hits"], 2)
+                self.assertEqual(len(tool.llm.prompts), 4)
+
+                map_budget = 4096
+                expanded = engine.answer(runtime, request)
+                self.assertEqual(
+                    {source.citation_id for source in expanded.graph_sources},
+                    {map_hidden, map_visible, shared_visible},
+                )
+                self.assertEqual(tool._last_action_data["summary_cache_hits"], 0)
+                self.assertEqual(len(tool.llm.prompts), 7)
+                self.assertEqual(len(graph.cross_calls), 3)
+
     def test_summary_required_shared_graph_failure_happens_before_map_llm(self):
         tool = self.make_tool()
         graph = FakeGraphContextService(cross_failed=True)
@@ -580,6 +645,76 @@ class RAGToolMultiDocumentTests(unittest.TestCase):
 
         self.assertIn("GraphRAG", output)
         self.assertEqual(tool.llm.prompts, [])
+
+    def test_summary_verifies_model_citations_before_caching_and_publishing(self):
+        for use_langgraph in (False, True):
+            with self.subTest(langgraph=use_langgraph):
+                tool = self.make_tool()
+                tool.graph_service = FakeGraphContextService()
+                query = "alpha"
+                pipeline = tool._pipelines["test"]
+                doc1, doc2 = (
+                    tool._citation_id(pipeline.search(query, document_id=doc, limit=1)[0])
+                    for doc in ("doc-1", "doc-2")
+                )
+                shared = tool._graph_citation_id("doc-1|doc-2", "canonical_entity", "canonical-alpha")
+                invalid_map = "S-0123456789ab"
+                invalid_reduce = "G-0123456789"
+                generate = tool.llm.generate
+
+                def answer(prompt, **kwargs):
+                    generate(prompt, **kwargs)
+                    if prompt.startswith("请仅根据以下资料总结文档 doc-1。"):
+                        return f"逐篇正文 [{doc1}] [{doc2}] [{invalid_map}] [1] [S-123]"
+                    if "请给出联合总结：" in prompt:
+                        return f"汇总正文 [{doc1}] [{doc2}] [{shared}] [{invalid_reduce}] [2]"
+                    return "普通正文"
+
+                tool.llm.generate = answer
+                with self.assertLogs("hello_agents.tools.builtin.rag_summary_workflow", "INFO") as logs:
+                    first, cached = (
+                        tool.execute_result(
+                            "ask", query=query, document_ids=["doc-1", "doc-2"],
+                            mode="summary", use_summary_workflow=use_langgraph,
+                        )
+                        for _ in range(2)
+                    )
+
+                self.assertTrue(first.success)
+                self.assertIn(f"汇总正文 [{doc1}] [{doc2}] [{shared}] [未核实引用] [2]", first.message)
+                self.assertNotIn(invalid_reduce, first.message)
+                self.assertEqual(first.message, cached.message)
+                self.assertEqual(cached.data["summary_cache_hits"], 2)
+                self.assertIn(f"逐篇正文 [{doc1}] [未核实引用] [未核实引用] [1] [S-123]", tool.llm.prompts[-1])
+                self.assertNotIn(invalid_map, tool.llm.prompts[-1])
+                self.assertEqual(first.data["summary_invalid_citations"], 3)
+                self.assertIn("invalid_citations=3", logs.output[-1])
+                self.assertNotIn(invalid_map, "\n".join(logs.output))
+                self.assertNotIn(invalid_reduce, "\n".join(logs.output))
+
+    def test_summary_rejects_model_output_with_only_citation_markers(self):
+        for use_langgraph in (False, True):
+            for rejected_stage in ("map", "reduce"):
+                with self.subTest(langgraph=use_langgraph, stage=rejected_stage):
+                    tool = self.make_tool()
+                    generate = tool.llm.generate
+
+                    def answer(prompt, **kwargs):
+                        generate(prompt, **kwargs)
+                        stage = "reduce" if "请给出联合总结：" in prompt else "map"
+                        return "- [S-0123456789ab]。" if stage == rejected_stage else "实际摘要正文"
+
+                    tool.llm.generate = answer
+                    result = tool.execute_result(
+                        "ask", query="alpha", document_ids=["doc-1", "doc-2"],
+                        mode="summary", use_summary_workflow=use_langgraph,
+                    )
+
+                    self.assertFalse(result.success)
+                    self.assertEqual(result.error_code, "QA_SUMMARY_INCOMPLETE")
+                    self.assertFalse(result.retryable)
+                    self.assertNotIn("0123456789ab", result.message)
+                    self.assertEqual(len(tool._document_summary_cache), 0 if rejected_stage == "map" else 2)
 
     def test_summary_auto_shared_graph_failure_falls_back_to_vector_summaries(
         self,
@@ -988,6 +1123,47 @@ class RAGToolMultiDocumentTests(unittest.TestCase):
         self.assertIn("单篇摘要失败", tool.llm.prompts[-1])
         self.assertNotIn("map boom", tool.llm.prompts[-1])
         self.assertIn("ANSWER-2", output)
+
+    def test_summary_excludes_shared_graph_after_partial_failure(self):
+        for use_langgraph in (False, True):
+            for graph_mode, document_ids in (
+                ("auto", ["doc-1", "doc-2"]),
+                ("auto", ["doc-1", "doc-2", "doc-3"]),
+                ("required", ["doc-1", "doc-2"]),
+            ):
+                with self.subTest(langgraph=use_langgraph, mode=graph_mode, scope=document_ids):
+                    tool = self.make_tool()
+                    graph = FakeGraphContextService()
+                    tool.graph_service = graph
+                    pipeline = tool._pipelines["test"]
+                    sample = pipeline.get_document_summary_context
+
+                    def sample_with_failure(document_id, limit):
+                        if document_id == "doc-1":
+                            raise RuntimeError("controlled map failure")
+                        return sample(document_id, limit)
+
+                    pipeline.get_document_summary_context = sample_with_failure
+                    result = tool.execute_result(
+                        "ask", query="summary graph", document_ids=document_ids,
+                        mode="summary", graph_mode=graph_mode, use_summary_workflow=use_langgraph,
+                    )
+
+                    self.assertTrue(result.success)
+                    self.assertIn("以下文档未纳入本次总结：doc-1", result.message)
+                    self.assertNotIn("shared-alpha", tool.llm.prompts[-1])
+                    self.assertNotIn("shared-alpha", result.message)
+                    self.assertEqual(result.data["summary_documents"], len(document_ids) - 1)
+                    self.assertEqual(result.data["graph_documents"], document_ids[1:])
+                    self.assertEqual(
+                        [source["document_id"] for source in result.data["graph_sources"]],
+                        document_ids[1:],
+                    )
+                    self.assertEqual(
+                        {source["document_id"] for source in result.data["sources"]},
+                        set(document_ids[1:]),
+                    )
+                    self.assertEqual([call[0] for call in graph.cross_calls], [document_ids])
 
     def test_summary_all_failures_skip_reduce(self):
         tool = self.make_tool()

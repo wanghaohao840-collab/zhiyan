@@ -26,6 +26,7 @@ from app.qa_observability import InProcessQaTelemetry
 from app.qa_repository import QaRepository
 from app.qa_worker import QaWorkerPool
 from hello_agents.core.llm import HelloAgentsLLM
+from hello_agents.tools.builtin.rag_context import ContextCapacityError
 from hello_agents.tools.builtin.rag_tool import RAGTool
 
 
@@ -459,6 +460,17 @@ def test_real_summary_worker_projects_sources_and_persists_progress(
             },
         }
     )
+    valid_ref = tool._graph_citation_id("doc-0|doc-1", "canonical_entity", "common")
+    unknown_ref = "G-0123456789"
+    generate = tool.llm.generate
+
+    def generate_with_citations(prompt):
+        answer = generate(prompt)
+        if "请给出联合总结：" in prompt:
+            return f"{answer} [{valid_ref}] [{unknown_ref}]"
+        return answer
+
+    monkeypatch.setattr(tool.llm, "generate", generate_with_citations)
     heartbeat = jobs.heartbeat
     progress = []
 
@@ -475,7 +487,9 @@ def test_real_summary_worker_projects_sources_and_persists_progress(
     job = jobs.get(OWNER, queued.job.id)
     message = qa.get_message(OWNER, queued.pending.assistant_message.id)
     assert job.status == message.status == "completed"
-    assert "PRIVATE_ANSWER" in message.content
+    assert f"PRIVATE_ANSWER_资料不存在其他差异 [{valid_ref}] [未核实引用]" in message.content
+    assert unknown_ref not in message.content
+    assert all(source.citation_id != unknown_ref for source in message.sources)
     rag_sources = [source for source in message.sources if source.source_type == "rag"]
     assert [(source.document_id, source.page_number) for source in rag_sources] == [
         ("doc-0", 3),
@@ -483,9 +497,7 @@ def test_real_summary_worker_projects_sources_and_persists_progress(
     ]
     graph_source, = [source for source in message.sources if source.source_type == "graph"]
     assert graph_source.document_id == "doc-0"
-    assert graph_source.citation_id == tool._graph_citation_id(
-        "doc-0|doc-1", "canonical_entity", "common"
-    )
+    assert graph_source.citation_id == valid_ref
     assert graph_source.excerpt == "shared term"
     assert [stage for _, stage in progress] == [
         "mapping", "mapping", "mapping", "mapping", "reducing", "completed",
@@ -647,18 +659,26 @@ def test_bootstrap_switch_only_applies_to_background_summary(tmp_path, monkeypat
     assert services.qa_worker_pool.answer_engine is services.qa_service.answer_engine is injected
 
 
-def test_summary_graph_avoids_debug_console_output(capsys, monkeypatch):
+def test_summary_graph_avoids_debug_console_output(capsys, monkeypatch, caplog):
     from langchain_core import globals as langchain_globals
 
     monkeypatch.setattr(langchain_globals, "_debug", True)
     runtime = summary_runtime(SummaryPipeline())
-    answer = RagQaAnswerEngine(enable_summary_workflow=True).answer(
-        runtime, QaAnswerRequest("PRIVATE_QUESTION", "", ("doc-0", "doc-1"), "summary")
-    )
+    with caplog.at_level("INFO", logger="hello_agents.tools.builtin.rag_summary_workflow"):
+        answer = RagQaAnswerEngine(enable_summary_workflow=True).answer(
+            runtime, QaAnswerRequest("PRIVATE_QUESTION", "", ("doc-0", "doc-1"), "summary")
+        )
 
     assert "PRIVATE_ANSWER" in answer.answer
     stdout, stderr = capsys.readouterr()
     assert "PRIVATE_" not in stdout + stderr
+    records = [record for record in caplog.records if hasattr(record, "qa_summary_stage")]
+    assert [record.qa_summary_stage for record in records] == [
+        "prepare", "map_documents", "collect", "reduce",
+    ]
+    assert {record.qa_summary_engine for record in records} == {"langgraph_debug_fallback"}
+    assert {record.qa_summary_job_id for record in records} == {None}
+    assert "PRIVATE_" not in caplog.text
 
 
 def test_summary_job_rejects_late_result_after_lease_takeover(
@@ -843,3 +863,300 @@ def test_summary_shutdown_does_not_commit_inflight_answer(worker_parts):
     assert jobs.recover_expired(now=job.lease_expires_at) == 1
     assert jobs.get(OWNER, job.id).status == "queued"
     assert registry.acquired == registry.released == [OWNER]
+
+
+@pytest.mark.parametrize("enable", [False, True])
+@pytest.mark.parametrize(("stage", "finish_reason", "category"), [
+    ("map", "length", "output_truncated"),
+    ("reduce", "length", "output_truncated"),
+    ("reduce", "content_filter", "safety_blocked"),
+    ("reduce", "tool_calls", "abnormal_finish"),
+    ("reduce", "function_call", "abnormal_finish"),
+    ("reduce", "PRIVATE_FINISH_REASON", "abnormal_finish"),
+    ("reduce", "stop", "empty_output"),
+])
+def test_summary_does_not_save_incomplete_model_output(
+    worker_parts, monkeypatch, caplog, enable, stage, finish_reason, category
+):
+    qa, jobs, _ = worker_parts
+    pool, registry, queued = start_multi_summary(
+        worker_parts, SummaryPipeline(), enable=enable
+    )
+    monkeypatch.setenv("SUMMARY_MAP_MAX_OUTPUT_TOKENS", "640")
+    monkeypatch.setenv("SUMMARY_REDUCE_MAX_OUTPUT_TOKENS", "1280")
+    llm = HelloAgentsLLM(max_retries=2, retry_backoff=0)
+    calls = []
+
+    def create(messages, max_tokens, **kwargs):
+        current = "map" if "请仅根据以下资料总结文档" in messages[-1]["content"] else "reduce"
+        calls.append((current, max_tokens))
+        invalid = current == stage
+        content = None if invalid and (stage == "map" or finish_reason == "stop") else (
+            "TRUNCATED_OUTPUT_SENTINEL" if invalid else "模型摘要已生成。"
+        )
+        return SimpleNamespace(choices=[SimpleNamespace(
+            finish_reason=finish_reason if invalid else "stop",
+            message=SimpleNamespace(content=content, reasoning_content="PRIVATE_REASONING"),
+        )])
+
+    llm.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    tool = registry.runtime.rag_tool
+    tool.llm = llm
+    reserves = []
+    context_budget = tool._context_budget
+
+    def budget(fixed_prompt, *, output_reserve=1024):
+        reserves.append(output_reserve)
+        return context_budget(fixed_prompt, output_reserve=output_reserve)
+
+    monkeypatch.setattr(tool, "_context_budget", budget)
+    claimed = jobs.claim_next("test-worker", lease_seconds=60)
+    pool.lease_seconds = 60
+    with caplog.at_level("INFO", logger="hello_agents.tools.builtin.rag_summary_workflow"):
+        pool._run_job("test-worker", claimed)
+
+    job = jobs.get(OWNER, queued.job.id)
+    answer = qa.get_message(OWNER, queued.pending.assistant_message.id)
+    assert job.status == answer.status == "failed"
+    assert job.safe_error_code == answer.safe_error_code == "QA_SUMMARY_INCOMPLETE"
+    assert job.attempt_count == 1
+    assert not answer.content and not answer.sources
+    assert calls == ([("map", 640)] * 2 + ([("reduce", 1280)] if stage == "reduce" else []))
+    assert reserves == ([640] * 2 + ([1280] if stage == "reduce" else []))
+    assert len(tool._document_summary_cache) == (2 if stage == "reduce" else 0)
+    records = [item for item in caplog.records if hasattr(item, "qa_summary_stage")]
+    assert records
+    assert len({item.qa_summary_run_id for item in records}) == 1
+    assert {item.qa_summary_job_id for item in records} == {job.id}
+    assert {item.qa_summary_attempt for item in records} == {1}
+    assert {item.qa_summary_engine for item in records} == {
+        "langgraph" if enable else "direct"
+    }
+    if stage == "map":
+        assert [item.qa_summary_stage for item in records] == ["prepare", "map_documents", "collect"]
+        assert records[1].qa_summary_output_issues == {category: 2}
+    else:
+        assert [item.qa_summary_stage for item in records] == [
+            "prepare", "map_documents", "collect", "reduce",
+        ]
+        assert records[-1].qa_summary_reason == category
+        assert records[-1].qa_summary_status == "error"
+
+    logs = "\n".join(str(item.__dict__) + item.getMessage() for item in records)
+    for value in ("TRUNCATED_OUTPUT_SENTINEL", "PRIVATE_", OWNER, "doc-0"):
+        assert value not in logs
+
+
+@pytest.mark.parametrize("enable", [False, True])
+@pytest.mark.parametrize(("scenario", "status", "code", "model_calls"), [
+    ("reduce", "failed", "QA_SUMMARY_CONTEXT_CAPACITY", 2),
+    ("all_maps", "failed", "QA_SUMMARY_CONTEXT_CAPACITY", 0),
+    ("mixed_transient", "queued", "QA_RAG_TRANSIENT", 0),
+    ("mixed_unknown", "failed", "QA_ENGINE_FAILED", 0),
+    ("partial", "completed", None, 2),
+    ("config", "failed", "QA_ENGINE_FAILED", 0),
+])
+def test_summary_reports_only_confirmed_capacity_failures(
+    worker_parts, monkeypatch, caplog, enable, scenario, status, code, model_calls,
+):
+    qa, jobs, _ = worker_parts
+    pipeline = SummaryPipeline(
+        TimeoutError("PRIVATE_PROVIDER") if scenario == "mixed_transient" else RuntimeError("PRIVATE_ERROR"),
+        ids_with_errors=("doc-1",) if scenario.startswith("mixed_") else (),
+    )
+    pool, registry, queued = start_multi_summary(worker_parts, pipeline, enable=enable)
+    tool = registry.runtime.rag_tool
+
+    def budget(prompt, **kwargs):
+        if "单篇文档摘要：" in prompt:
+            return 30 if scenario == "reduce" else 4096
+        if scenario == "all_maps" or (
+            scenario in {"mixed_transient", "mixed_unknown", "partial"} and "doc-0" in prompt
+        ):
+            raise ContextCapacityError("PRIVATE_BUDGET_DETAIL")
+        return 4096
+
+    monkeypatch.setattr(tool, "_context_budget", budget)
+    if scenario == "config":
+        monkeypatch.setenv("SUMMARY_MAP_MAX_OUTPUT_TOKENS", "invalid")
+    claimed = jobs.claim_next("test-worker", lease_seconds=60)
+    with caplog.at_level("INFO", logger="hello_agents.tools.builtin.rag_summary_workflow"):
+        pool._run_job("test-worker", claimed)
+
+    job = jobs.get(OWNER, queued.job.id)
+    answer = qa.get_message(OWNER, queued.pending.assistant_message.id)
+    assert (job.status, job.safe_error_code, job.attempt_count) == (status, code, 1)
+    assert len(tool.llm.prompts) == model_calls
+    if status == "failed":
+        assert (answer.status, answer.safe_error_code) == (status, code)
+        assert not answer.content and not answer.sources
+    elif status == "completed":
+        assert "以下文档未纳入本次总结：doc-0" in answer.content
+        assert {source.document_id for source in answer.sources} == {"doc-1"}
+    capacity_stages = [
+        record.qa_summary_stage for record in caplog.records
+        if getattr(record, "qa_summary_reason", None) == "context_capacity"
+    ]
+    expected_stages = {"reduce": ["reduce"], "all_maps": ["collect"]}
+    assert capacity_stages == expected_stages.get(scenario, [])
+    assert "PRIVATE_BUDGET_DETAIL" not in caplog.text
+
+
+@pytest.mark.parametrize("reason", ["stop", None])
+def test_summary_reuses_only_completed_maps_at_the_same_budget(monkeypatch, reason):
+    monkeypatch.delenv("SUMMARY_MAP_MAX_OUTPUT_TOKENS", raising=False)
+    monkeypatch.delenv("SUMMARY_REDUCE_MAX_OUTPUT_TOKENS", raising=False)
+    runtime = summary_runtime(SummaryPipeline())
+    llm = HelloAgentsLLM()
+    calls = []
+
+    def create(messages, max_tokens, **kwargs):
+        prompt = messages[-1]["content"]
+        calls.append(max_tokens)
+        is_bad_map = "请仅根据以下资料总结文档 doc-1。" in prompt
+        choice = SimpleNamespace(message=SimpleNamespace(content="前半句"))
+        if reason:
+            choice.finish_reason = reason
+        if is_bad_map:
+            choice.finish_reason = "length"
+        return SimpleNamespace(choices=[choice])
+
+    llm.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    runtime.rag_tool.llm = llm
+    engine = RagQaAnswerEngine(enable_summary_workflow=True)
+    request = QaAnswerRequest("概括", "", ("doc-0", "doc-1"), "summary")
+
+    for expected_calls in (3, 2):
+        calls.clear()
+        answer = engine.answer(runtime, request)
+        assert calls == [1024] * expected_calls
+        assert {source.document_id for source in answer.sources} == {"doc-0"}
+        assert "以下文档未纳入本次总结：doc-1" in answer.answer
+
+    monkeypatch.setenv("SUMMARY_MAP_MAX_OUTPUT_TOKENS", "640")
+    calls.clear()
+    engine.answer(runtime, request)
+    assert calls == [640, 640, 1024]
+    assert len(runtime.rag_tool._document_summary_cache) == 2
+
+
+@pytest.mark.parametrize("limit", ["invalid", "0", "8193", "4096"])
+def test_summary_rejects_invalid_budget_before_model_calls(monkeypatch, limit):
+    monkeypatch.setenv("SUMMARY_MAP_MAX_OUTPUT_TOKENS", limit)
+    runtime = summary_runtime(SummaryPipeline())
+    llm = runtime.rag_tool.llm
+    llm.context_window_tokens = 4096
+    request = QaAnswerRequest("概括", "", ("doc-0", "doc-1"), "summary")
+
+    with pytest.raises(QaEngineError) as failure:
+        RagQaAnswerEngine().answer(runtime, request)
+
+    assert not failure.value.retryable
+    assert not llm.prompts
+
+
+@pytest.mark.parametrize("enable", [False, True])
+def test_summary_model_override_is_snapshotted_and_cache_is_model_specific(
+    monkeypatch, enable,
+):
+    monkeypatch.setenv("SUMMARY_MODEL_ID", "   ")
+    runtime = summary_runtime(SummaryPipeline())
+    llm = HelloAgentsLLM(model="global-model")
+    calls = []
+
+    def create(model, messages, **kwargs):
+        prompt = messages[-1]["content"]
+        stage = "map" if "请仅根据以下资料总结文档" in prompt else "reduce"
+        calls.append((stage, model))
+        if stage == "map" and model == "summary-model":
+            monkeypatch.setenv("SUMMARY_MODEL_ID", "next-model")
+        return SimpleNamespace(choices=[SimpleNamespace(
+            finish_reason="stop", message=SimpleNamespace(content="完整摘要"),
+        )])
+
+    llm.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    runtime.rag_tool.llm = llm
+    engine = RagQaAnswerEngine(enable_summary_workflow=enable)
+    request = QaAnswerRequest("概括", "", ("doc-0", "doc-1"), "summary")
+    engine.answer(runtime, request)
+    assert calls == [("map", "global-model")] * 2 + [("reduce", "global-model")]
+
+    monkeypatch.setenv("SUMMARY_MODEL_ID", " summary-model ")
+    calls.clear()
+    engine.answer(runtime, request)
+    assert calls == [("map", "summary-model")] * 2 + [("reduce", "summary-model")]
+
+    monkeypatch.setenv("SUMMARY_MODEL_ID", "summary-model")
+    calls.clear()
+    engine.answer(runtime, request)
+    assert calls == [("reduce", "summary-model")]
+    assert llm.generate("普通问答") == "完整摘要"
+    assert calls[-1][1] == llm.model == "global-model"
+
+
+def test_explicit_summary_model_requires_client_support(monkeypatch):
+    monkeypatch.setenv("SUMMARY_MODEL_ID", "different-model")
+    runtime = summary_runtime(SummaryPipeline())
+    request = QaAnswerRequest("概括", "", ("doc-0", "doc-1"), "summary")
+
+    with pytest.raises(QaEngineError) as failure:
+        RagQaAnswerEngine().answer(runtime, request)
+
+    assert failure.value.code == "rag_config"
+    assert not failure.value.retryable
+    assert not runtime.rag_tool.llm.prompts
+
+
+def test_invalid_summary_model_is_not_retried_or_replaced(monkeypatch):
+    monkeypatch.setenv("SUMMARY_MODEL_ID", "missing")
+    runtime = summary_runtime(SummaryPipeline())
+    llm = HelloAgentsLLM(model="global-model", max_retries=2, retry_backoff=0)
+    models = []
+
+    class ModelRejected(Exception):
+        status_code = 400
+
+    def create(model, **kwargs):
+        models.append(model)
+        raise ModelRejected("502 upstream detail must not trigger a retry")
+
+    llm.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    runtime.rag_tool.llm = llm
+    request = QaAnswerRequest("概括", "", ("doc-0", "doc-1"), "summary")
+
+    with pytest.raises(QaEngineError) as failure:
+        RagQaAnswerEngine().answer(runtime, request)
+
+    assert not failure.value.retryable
+    assert models == ["missing", "missing"]
+    assert llm.model == "global-model"
+
+
+def test_summary_retry_logs_are_separated_by_attempt(worker_parts, caplog):
+    qa, jobs, _ = worker_parts
+    pipeline = SummaryPipeline(
+        TimeoutError("PRIVATE_TIMEOUT"), ids_with_errors=("doc-0", "doc-1"),
+    )
+    pool, _, queued = start_multi_summary(worker_parts, pipeline, enable=True)
+    pool.lease_seconds = 60
+
+    with caplog.at_level("INFO", logger="hello_agents.tools.builtin.rag_summary_workflow"):
+        first = jobs.claim_next("same-worker", lease_seconds=60)
+        pool._run_job("same-worker", first)
+        assert jobs.get(OWNER, queued.job.id).status == "queued"
+
+        pipeline.ids_with_errors = frozenset()
+        second = jobs.claim_next("same-worker", lease_seconds=60)
+        pool._run_job("same-worker", second)
+
+    assert jobs.get(OWNER, queued.job.id).status == "completed"
+    assert qa.get_message(OWNER, queued.pending.assistant_message.id).sources
+    records = [item for item in caplog.records if hasattr(item, "qa_summary_stage")]
+    assert {item.qa_summary_job_id for item in records} == {queued.job.id}
+    runs = {
+        index: {item.qa_summary_run_id for item in records if item.qa_summary_attempt == index}
+        for index in (1, 2)
+    }
+    assert len(runs[1]) == len(runs[2]) == 1
+    assert runs[1].isdisjoint(runs[2])
+    assert "PRIVATE_TIMEOUT" not in caplog.text
