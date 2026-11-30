@@ -8,6 +8,8 @@ import {
   FolderOpen,
   GitBranch,
   Layers,
+  MessageSquare,
+  MessageSquarePlus,
   Search,
   Send,
 } from 'lucide-react';
@@ -27,7 +29,9 @@ interface SidebarTreeProps {
   onChangeSearch: (query: string) => void;
   groups: ProjectSessionGroup[];
   selectedSessionId: string | null;
+  isNewChat?: boolean;
   onSelectSession: (sessionId: string) => void;
+  onNewChat: () => void;
   runningCount: number;
 }
 
@@ -102,6 +106,7 @@ interface ConversationNodeProps {
   session: SessionSummary;
   viewMode: HarnessViewMode;
   selectedSessionId: string | null;
+  isNewChat?: boolean;
   searchActive: boolean;
   showProjectBadge?: boolean;
   onSelectSession: (sessionId: string) => void;
@@ -114,19 +119,21 @@ function ConversationNode({
   session,
   viewMode,
   selectedSessionId,
+  isNewChat = false,
   searchActive,
   showProjectBadge = false,
   onSelectSession,
 }: ConversationNodeProps) {
   const children = session.child_sessions ?? [];
-  const hasSelectedChild = children.some((c) => c.session_id === selectedSessionId);
+  const isSessionView = viewMode === 'monitor' || (viewMode === 'chat' && !isNewChat);
+  const hasSelectedChild = isSessionView && children.some((c) => c.session_id === selectedSessionId);
   const [manualToggle, setManualToggle] = useState<boolean | null>(null);
 
   // 搜索命中子代理或当前正在查看该对话下的子代理时自动展开；默认收起保持左侧极简
   const childrenExpanded =
     manualToggle !== null ? manualToggle : hasSelectedChild || searchActive;
 
-  const isRootSelected = viewMode === 'monitor' && session.session_id === selectedSessionId;
+  const isRootSelected = isSessionView && session.session_id === selectedSessionId;
   const childNicknames = children
     .map((c) => c.agent_nickname || (c.source_kind === 'harness' ? '续轮' : '子代理'))
     .slice(0, 3)
@@ -177,7 +184,7 @@ function ConversationNode({
             <div className="ch-sub-list">
               {children.map((child) => {
                 const isChildSelected =
-                  viewMode === 'monitor' && child.session_id === selectedSessionId;
+                  isSessionView && child.session_id === selectedSessionId;
                 const cleanChildTitle = child.agent_nickname
                   ? child.title.replace(new RegExp(`^\\[${child.agent_nickname}\\]\\s*`), '')
                   : child.title;
@@ -219,7 +226,9 @@ export function SidebarTree({
   onChangeSearch,
   groups,
   selectedSessionId,
+  isNewChat = false,
   onSelectSession,
+  onNewChat,
   runningCount,
 }: SidebarTreeProps) {
   const [filterMode, setFilterMode] = useState<SidebarFilterMode>('project');
@@ -284,7 +293,17 @@ export function SidebarTree({
         </div>
       </div>
 
-      <div className="ch-nav-tabs" role="tablist" aria-label="功能视图">
+      <div className="ch-nav-tabs ch-nav-tabs-4" role="tablist" aria-label="功能视图">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === 'chat'}
+          className={`ch-nav-tab ${viewMode === 'chat' ? 'is-active' : ''}`}
+          onClick={() => onChangeView('chat')}
+        >
+          <MessageSquare size={12} />
+          <span>对话</span>
+        </button>
         <button
           type="button"
           role="tab"
@@ -298,6 +317,16 @@ export function SidebarTree({
         <button
           type="button"
           role="tab"
+          aria-selected={viewMode === 'dispatch'}
+          className={`ch-nav-tab ${viewMode === 'dispatch' ? 'is-active' : ''}`}
+          onClick={() => onChangeView('dispatch')}
+        >
+          <Send size={12} />
+          <span>派单</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={viewMode === 'packets'}
           className={`ch-nav-tab ${viewMode === 'packets' ? 'is-active' : ''}`}
           onClick={() => onChangeView('packets')}
@@ -305,15 +334,16 @@ export function SidebarTree({
           <Layers size={12} />
           <span>任务包</span>
         </button>
+      </div>
+
+      <div className="ch-new-chat-row">
         <button
           type="button"
-          role="tab"
-          aria-selected={viewMode === 'dispatch'}
-          className={`ch-nav-tab ${viewMode === 'dispatch' ? 'is-active' : ''}`}
-          onClick={() => onChangeView('dispatch')}
+          className={`ch-new-chat-btn ${viewMode === 'chat' && isNewChat ? 'is-active' : ''}`}
+          onClick={onNewChat}
         >
-          <Send size={12} />
-          <span>派单</span>
+          <MessageSquarePlus size={13} />
+          <span>新建任务对话</span>
         </button>
       </div>
 
@@ -394,6 +424,7 @@ export function SidebarTree({
                               session={session}
                               viewMode={viewMode}
                               selectedSessionId={selectedSessionId}
+                              isNewChat={isNewChat}
                               searchActive={searchActive}
                               onSelectSession={onSelectSession}
                             />
@@ -423,6 +454,7 @@ export function SidebarTree({
                       session={session}
                       viewMode={viewMode}
                       selectedSessionId={selectedSessionId}
+                      isNewChat={isNewChat}
                       searchActive={searchActive}
                       showProjectBadge
                       onSelectSession={onSelectSession}

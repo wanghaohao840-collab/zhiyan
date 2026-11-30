@@ -31,6 +31,8 @@
   --ch-amber-soft: rgba(133, 57, 11, 0.14);
   --ch-amber-border: rgba(133, 57, 11, 0.36);
   --ch-shadow-sm: 0 2px 6px rgba(68, 52, 22, 0.09);
+  --ch-shadow-md: 0 6px 20px rgba(68, 52, 22, 0.08), 0 1px 3px rgba(68, 52, 22, 0.06);
+  --ch-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ch-mono: 'Cascadia Code', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
@@ -64,6 +66,7 @@
   --ch-amber-soft: rgba(251, 191, 36, 0.16);
   --ch-amber-border: rgba(251, 191, 36, 0.38);
   --ch-shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.32);
+  --ch-shadow-md: 0 10px 28px rgba(0, 0, 0, 0.36), 0 1px 4px rgba(0, 0, 0, 0.28);
 }
 
 * {
@@ -94,9 +97,16 @@ body,
   background: var(--ch-bg);
 }
 
+.ch-shell.is-sidebar-collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 @media (max-width: 680px) {
   .ch-shell {
     grid-template-columns: 186px minmax(0, 1fr);
+  }
+  .ch-shell.is-sidebar-collapsed {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -156,6 +166,55 @@ body,
   grid-template-columns: repeat(3, 1fr);
   gap: 3px;
   padding: 8px 10px 6px;
+}
+
+.ch-nav-tabs-4 {
+  grid-template-columns: repeat(4, 1fr);
+  gap: 2px;
+  padding: 8px 8px 6px;
+}
+
+.ch-nav-tabs-4 .ch-nav-tab {
+  font-size: 11px;
+  padding: 5px 3px;
+  gap: 3px;
+}
+
+.ch-new-chat-row {
+  padding: 0 10px 6px;
+}
+
+.ch-new-chat-btn {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px dashed var(--ch-border-strong);
+  background: var(--ch-bg-card);
+  color: var(--ch-text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 150ms var(--ch-ease-out), border-color 150ms var(--ch-ease-out), transform 140ms var(--ch-ease-out);
+}
+
+.ch-new-chat-btn:hover {
+  background: var(--ch-bg-subtle);
+  border-style: solid;
+}
+
+.ch-new-chat-btn:active {
+  transform: scale(0.98);
+}
+
+.ch-new-chat-btn.is-active {
+  border-style: solid;
+  border-color: var(--ch-accent);
+  background: var(--ch-accent-soft);
+  color: var(--ch-accent);
 }
 
 .ch-nav-tab {
@@ -1311,4 +1370,825 @@ body,
   color: var(--ch-text-muted);
   text-align: center;
   padding: 24px;
+}
+
+
+/* === Conversational Task Workspace (图二风格对话执行界面) === */
+.ch-cchat-root {
+  background: var(--ch-bg);
+}
+
+.ch-cchat-topbar {
+  padding: 10px 16px;
+}
+
+.ch-cchat-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ch-cchat-icon-btn {
+  padding: 4px 6px;
+  flex-shrink: 0;
+}
+
+.ch-cchat-header-folder {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ch-text-secondary);
+  flex-shrink: 0;
+}
+
+.ch-cchat-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 24px 28px;
+}
+
+.ch-cchat-thread {
+  max-width: 780px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+.ch-cchat-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ch-cchat-turn-pending {
+  opacity: 0.92;
+}
+
+/* 用户对话任务说明块 */
+.ch-cchat-user-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+}
+
+.ch-cchat-user-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ch-text-muted);
+}
+
+.ch-cchat-turn-badge {
+  font-weight: 600;
+  color: var(--ch-text-secondary);
+}
+
+.ch-cchat-meta-muted {
+  color: var(--ch-text-muted);
+}
+
+.ch-cchat-user-card {
+  max-width: min(88%, 660px);
+  padding: 11px 15px;
+  border-radius: 14px;
+  border-top-right-radius: 5px;
+  background: var(--ch-bg-subtle);
+  border: 1px solid var(--ch-border);
+  color: var(--ch-text);
+  word-break: break-word;
+}
+
+.ch-cchat-contract-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ch-text);
+  margin-bottom: 5px;
+}
+
+.ch-cchat-user-md {
+  font-size: 13px;
+  line-height: 1.62;
+}
+
+/* Codex 对话答复与执行反馈流 */
+.ch-cchat-assistant-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ch-cchat-prose {
+  color: var(--ch-text);
+  word-break: break-word;
+}
+
+.ch-cchat-prose .ch-md {
+  font-size: 13.5px;
+  line-height: 1.7;
+}
+
+.ch-cchat-final-reply {
+  padding-top: 2px;
+}
+
+/* 精简命令活动行（匹配图二 “运行了命令”） */
+.ch-cchat-activity-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ch-cchat-activity-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 8px;
+  margin-left: -8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ch-text-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms var(--ch-ease-out), color 140ms var(--ch-ease-out), border-color 140ms var(--ch-ease-out);
+}
+
+.ch-cchat-activity-trigger:hover,
+.ch-cchat-activity-trigger.is-open {
+  background: var(--ch-bg-subtle);
+  color: var(--ch-text);
+}
+
+.ch-cchat-activity-icon {
+  color: var(--ch-text-muted);
+  flex-shrink: 0;
+}
+
+.ch-cchat-cmd-err-count {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  background: var(--ch-red-soft);
+  color: var(--ch-red);
+  border: 1px solid var(--ch-red-border);
+}
+
+.ch-cchat-activity-dur {
+  font-size: 11.5px;
+  color: var(--ch-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.ch-cchat-subtrigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--ch-border);
+  background: transparent;
+  color: var(--ch-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color 140ms var(--ch-ease-out), color 140ms var(--ch-ease-out), border-color 140ms var(--ch-ease-out);
+}
+
+.ch-cchat-subtrigger:hover,
+.ch-cchat-subtrigger.is-open {
+  background: var(--ch-bg-card);
+  color: var(--ch-text);
+  border-color: var(--ch-border-strong);
+}
+
+.ch-cchat-live-cmd {
+  font-family: var(--ch-mono);
+  font-size: 11.5px;
+  color: var(--ch-text-secondary);
+  background: var(--ch-bg-subtle);
+  border: 1px solid var(--ch-border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ch-cchat-cmd-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 11px;
+  border: 1px solid var(--ch-border);
+  background: var(--ch-bg-subtle);
+}
+
+.ch-cchat-reasoning-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--ch-border);
+  background: var(--ch-bg-subtle);
+}
+
+/* 居中分隔提醒（匹配图二额度/中断提醒样式） */
+.ch-cchat-notice-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 4px 0;
+  color: var(--ch-text-muted);
+  font-size: 12px;
+}
+
+.ch-cchat-notice-line {
+  flex: 1;
+  height: 1px;
+  background: var(--ch-border);
+  min-width: 24px;
+}
+
+.ch-cchat-notice-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ch-text-secondary);
+  text-align: center;
+  max-width: 82%;
+  line-height: 1.45;
+}
+
+/* 已编辑 N 个文件结果反馈卡（匹配图二核心文件卡片） */
+.ch-cchat-files-card {
+  border-radius: 14px;
+  border: 1px solid var(--ch-border);
+  background: var(--ch-bg-card);
+  box-shadow: var(--ch-shadow-sm);
+  overflow: hidden;
+}
+
+.ch-cchat-files-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--ch-border);
+}
+
+.ch-cchat-files-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ch-cchat-files-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--ch-bg-subtle);
+  border: 1px solid var(--ch-border);
+  color: var(--ch-text-secondary);
+  flex-shrink: 0;
+}
+
+.ch-cchat-files-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.ch-cchat-files-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ch-text);
+  line-height: 1.3;
+}
+
+.ch-cchat-files-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.ch-cchat-view-diff-btn {
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-weight: 500;
+}
+
+.ch-cchat-files-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.ch-cchat-file-row-wrap + .ch-cchat-file-row-wrap {
+  border-top: 1px solid color-mix(in srgb, var(--ch-border) 55%, transparent);
+}
+
+.ch-cchat-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 14px;
+  font-size: 12.5px;
+  transition: background-color 140ms var(--ch-ease-out);
+}
+
+.ch-cchat-file-row.is-clickable {
+  cursor: pointer;
+}
+
+.ch-cchat-file-row.is-clickable:hover {
+  background: var(--ch-bg-subtle);
+}
+
+.ch-cchat-file-path {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--ch-mono);
+  font-size: 12px;
+}
+
+.ch-cchat-file-caret {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ch-text-muted);
+  margin-right: 5px;
+  flex-shrink: 0;
+}
+
+.ch-cchat-file-dir {
+  color: var(--ch-text-muted);
+}
+
+.ch-cchat-file-name {
+  color: var(--ch-text);
+  font-weight: 600;
+}
+
+.ch-cchat-file-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.ch-cchat-diff-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--ch-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ch-diff-stat-add {
+  color: var(--ch-green);
+}
+
+.ch-diff-stat-del {
+  color: var(--ch-red);
+}
+
+.ch-cchat-change-tag {
+  font-size: 11px;
+  color: var(--ch-text-muted);
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--ch-bg-subtle);
+}
+
+.ch-cchat-open-link {
+  border: 1px solid var(--ch-border);
+  background: transparent;
+  color: var(--ch-text-secondary);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 140ms var(--ch-ease-out), color 140ms var(--ch-ease-out), transform 130ms var(--ch-ease-out);
+}
+
+.ch-cchat-open-link:hover {
+  background: var(--ch-bg-card);
+  color: var(--ch-text);
+  border-color: var(--ch-border-strong);
+}
+
+.ch-cchat-open-link:active {
+  transform: scale(0.96);
+}
+
+.ch-cchat-diff-pre {
+  max-height: 280px;
+  border-top: 1px solid var(--ch-border);
+}
+
+/* 新对话欢迎态 */
+.ch-cchat-welcome {
+  max-width: 680px;
+  margin: 24px auto 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 14px;
+}
+
+.ch-cchat-welcome-badge {
+  width: 42px;
+  height: 42px;
+  border-radius: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--ch-blue-soft);
+  border: 1px solid var(--ch-blue-border);
+  color: var(--ch-blue);
+}
+
+.ch-cchat-welcome-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--ch-text);
+}
+
+.ch-cchat-welcome-desc {
+  margin: 0;
+  max-width: 540px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--ch-text-secondary);
+}
+
+.ch-cchat-starters {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.ch-cchat-starter-chip {
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--ch-border);
+  background: var(--ch-bg-card);
+  color: var(--ch-text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 150ms var(--ch-ease-out), background-color 150ms var(--ch-ease-out), transform 140ms var(--ch-ease-out);
+}
+
+.ch-cchat-starter-chip:hover {
+  border-color: var(--ch-border-strong);
+  background: var(--ch-bg-subtle);
+}
+
+.ch-cchat-starter-chip:active {
+  transform: scale(0.98);
+}
+
+.ch-cchat-starter-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ch-text);
+}
+
+.ch-cchat-starter-sub {
+  font-size: 11px;
+  color: var(--ch-text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  line-height: 1.45;
+}
+
+.ch-cchat-recent-box {
+  width: 100%;
+  margin-top: 8px;
+  text-align: left;
+}
+
+.ch-cchat-recent-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ch-text-muted);
+  margin-bottom: 6px;
+}
+
+.ch-cchat-recent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ch-cchat-recent-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--ch-border);
+  background: var(--ch-bg-card);
+  color: var(--ch-text);
+  cursor: pointer;
+  text-align: left;
+  font-size: 12px;
+  transition: background-color 140ms var(--ch-ease-out), border-color 140ms var(--ch-ease-out);
+}
+
+.ch-cchat-recent-item:hover {
+  background: var(--ch-bg-subtle);
+  border-color: var(--ch-border-strong);
+}
+
+.ch-cchat-recent-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.ch-cchat-recent-meta {
+  font-size: 11px;
+  color: var(--ch-text-muted);
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 底部对话输入底座（匹配图二 “和 Codex 一起工作”） */
+.ch-cchat-composer-dock {
+  flex-shrink: 0;
+  padding: 10px 20px 16px;
+  border-top: 1px solid color-mix(in srgb, var(--ch-border) 55%, transparent);
+  background: var(--ch-bg);
+}
+
+.ch-cchat-composer {
+  max-width: 780px;
+  margin: 0 auto;
+  border-radius: 16px;
+  border: 1px solid var(--ch-border-strong);
+  background: var(--ch-bg-card);
+  box-shadow: var(--ch-shadow-md);
+  display: flex;
+  flex-direction: column;
+  transition: border-color 160ms var(--ch-ease-out), box-shadow 160ms var(--ch-ease-out);
+}
+
+.ch-cchat-composer:focus-within {
+  border-color: var(--ch-blue);
+  box-shadow: 0 0 0 2px var(--ch-blue-soft), var(--ch-shadow-md);
+}
+
+.ch-cchat-composer-context {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 14px 4px;
+  font-size: 11.5px;
+  color: var(--ch-text-muted);
+}
+
+.ch-cchat-ctx-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ch-text-secondary);
+}
+
+.ch-cchat-ws-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ch-text-secondary);
+}
+
+.ch-cchat-inline-select {
+  border: 1px solid var(--ch-border);
+  background: var(--ch-bg-subtle);
+  color: var(--ch-text);
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 11.5px;
+  font-family: inherit;
+  outline: none;
+  cursor: pointer;
+}
+
+.ch-cchat-cli-warn {
+  margin-left: auto;
+  color: var(--ch-red);
+  font-size: 11px;
+}
+
+.ch-cchat-textarea {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--ch-text);
+  padding: 6px 14px 8px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  font-family: inherit;
+  resize: none;
+  outline: none;
+  min-height: 46px;
+  max-height: 160px;
+}
+
+.ch-cchat-textarea::placeholder {
+  color: var(--ch-text-muted);
+}
+
+.ch-cchat-composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px 10px 12px;
+}
+
+.ch-cchat-composer-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ch-cchat-pill-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ch-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 140ms var(--ch-ease-out), border-color 140ms var(--ch-ease-out), color 140ms var(--ch-ease-out);
+}
+
+.ch-cchat-pill-select:hover {
+  background: var(--ch-bg-subtle);
+  border-color: var(--ch-border);
+  color: var(--ch-text);
+}
+
+.ch-cchat-pill-select.is-caution {
+  color: var(--ch-amber);
+  background: var(--ch-amber-soft);
+  border-color: var(--ch-amber-border);
+}
+
+.ch-cchat-pill-select select {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  font-family: inherit;
+  outline: none;
+  cursor: pointer;
+  padding-right: 2px;
+}
+
+.ch-cchat-pill-select select option {
+  background: var(--ch-bg-card);
+  color: var(--ch-text);
+}
+
+.ch-cchat-ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ch-text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background-color 140ms var(--ch-ease-out), color 140ms var(--ch-ease-out), transform 130ms var(--ch-ease-out);
+}
+
+.ch-cchat-ghost-btn:hover {
+  background: var(--ch-bg-subtle);
+  color: var(--ch-text);
+}
+
+.ch-cchat-ghost-btn:active {
+  transform: scale(0.97);
+}
+
+.ch-cchat-composer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+}
+
+.ch-cchat-kbd-hint {
+  font-size: 11px;
+  color: var(--ch-text-muted);
+}
+
+@media (max-width: 680px) {
+  .ch-cchat-kbd-hint {
+    display: none;
+  }
+}
+
+.ch-cchat-send-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: none;
+  background: var(--ch-blue);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 140ms var(--ch-ease-out), opacity 140ms var(--ch-ease-out), background-color 140ms var(--ch-ease-out);
+}
+
+.ch-cchat-send-btn:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.ch-cchat-send-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.ch-cchat-send-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.ch-cchat-send-btn.is-stop {
+  background: var(--ch-red);
+}
+
+.ch-sidebar-reopen-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--ch-border);
+  background: var(--ch-bg-rail);
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ch-dot-blue {
+    animation: none;
+  }
+  .ch-new-chat-btn:active,
+  .ch-cchat-open-link:active,
+  .ch-cchat-starter-chip:active,
+  .ch-cchat-ghost-btn:active,
+  .ch-cchat-send-btn:active {
+    transform: none;
+  }
 }

@@ -76,6 +76,8 @@ class FileChangeStep(BaseModel):
     change_type: str = "update"
     diff_preview: str = ""
     diff_truncated: bool = False
+    additions: int = 0
+    deletions: int = 0
 
 
 class SubAgentStep(BaseModel):
@@ -118,6 +120,8 @@ class SessionTurn(BaseModel):
     packet_id: str | None = None
     allowed_files: list[str] = Field(default_factory=list)
     prompt: str = ""
+    user_message: str | None = None
+    dispatch_mode: Literal["explicit", "chat"] | None = None
     prompt_line_count: int = 0
     status: str = "completed"
     command_count: int = 0
@@ -280,8 +284,10 @@ class SpecInferenceResult(BaseModel):
 
 
 class DispatchRequest(BaseModel):
-    """向 Codex 发起显式派单的请求契约（支持按方案与行业标准自动补全空白字段）。"""
+    """向 Codex 发起显式派单或对话式任务执行的请求契约（支持按方案与行业标准自动补全空白字段）。"""
 
+    dispatch_mode: Literal["explicit", "chat"] = "explicit"
+    user_message: str | None = None
     title: str = Field(default="", max_length=180)
     objective: str = ""
     workspace: str | None = None
@@ -312,6 +318,10 @@ class DispatchRoundRecord(BaseModel):
     run_id: str
     session_id: str
     round_number: int = 1
+    dispatch_mode: Literal["explicit", "chat"] = "explicit"
+    user_message: str | None = None
+    origin_thread_id: str | None = None
+    prior_turn_count: int = 0
     title: str
     workspace: str
     project_name: str

@@ -16,6 +16,7 @@ from codex_harness.repository.session_repository import (
 from codex_harness.schema.contracts import (
     DashboardSnapshot,
     DispatchRoundRecord,
+    FileChangeStep,
     ProjectSessionGroup,
     SessionDetail,
     SessionSummary,
@@ -31,6 +32,36 @@ def _parse_iso_ts(raw: str | None) -> float:
         return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return 0.0
+
+
+def _normalize_rel_path(raw_path: str, workspace: str | None) -> str:
+    """将工作区内的绝对路径归一化为 POSIX 相对路径，消除绝对路径与相对路径的重复计数。"""
+    cleaned = raw_path.strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    if workspace:
+        ws_norm = workspace.strip().replace("\\", "/").rstrip("/")
+        if ws_norm:
+            ws_prefix = ws_norm + "/"
+            if cleaned.lower().startswith(ws_prefix.lower()):
+                return cleaned[len(ws_prefix) :]
+    return cleaned
+
+
+def _dedupe_changed_files(paths: list[str], workspace: str | None) -> list[str]:
+    """按归一化相对路径去重改动文件列表，优先保留相对路径展示。"""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        norm = _normalize_rel_path(raw, workspace)
+        if not norm:
+            continue
+        key = norm.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append(norm)
+    return ordered
 
 
 class MonitorService:
@@ -63,9 +94,10 @@ class MonitorService:
         latest = rounds[-1]
         first = rounds[0]
         total_cmds = sum(item.command_count for item in rounds)
-        all_files: set[str] = set()
-        for item in rounds:
-            all_files.update(item.changed_files)
+        all_files = _dedupe_changed_files(
+            [fpath for item in rounds for fpath in item.changed_files],
+            latest.workspace,
+        )
 
         updated_iso = latest.completed_at or latest.started_at
         updated_ts = _parse_iso_ts(updated_iso)
@@ -81,7 +113,7 @@ class MonitorService:
             model=latest.routing.model,
             effort=latest.routing.effort.value,
             role=latest.routing.role.value,
-            turn_count=len(rounds),
+            turn_count=first.prior_turn_count + len(rounds),
             status=latest.status.value,
             started_at=first.started_at,
             updated_at=updated_iso,
@@ -285,32 +317,83 @@ class MonitorService:
         if rounds:
             summary = self._build_harness_session_summary(rounds)
             turns: list[SessionTurn] = []
-            # 若底层 Codex rollout 文件也已落盘，可提取更丰富的 Command/Diff 轨迹作为补充
-            rollout_detail = (
-                self._session_repo.get_session_detail(summary.codex_thread_id)
-                if summary.codex_thread_id
-                else None
-            )
+            rollout_cache: dict[str, SessionDetail | None] = {}
 
-            for idx, run in enumerate(rounds):
+            def get_rollout(thread_id: str | None) -> SessionDetail | None:
+                if not thread_id:
+                    return None
+                if thread_id not in rollout_cache:
+                    rollout_cache[thread_id] = self._session_repo.get_session_detail(thread_id)
+                return rollout_cache[thread_id]
+
+            # 若本 Harness 会话续接自既有本机 Codex 原生对话，前置其既有历史轮次以便在同一对话流中完整呈现
+            first_round = rounds[0]
+            prior_added = 0
+            if first_round.origin_thread_id and first_round.prior_turn_count > 0:
+                origin_detail = get_rollout(first_round.origin_thread_id)
+                if origin_detail is not None:
+                    for p_idx, p_turn in enumerate(origin_detail.turns[: first_round.prior_turn_count], start=1):
+                        turns.append(p_turn.model_copy(update={"turn_index": p_idx}))
+                    prior_added = len(turns)
+
+            thread_round_counts: dict[str, int] = {}
+            latest_rollout = get_rollout(summary.codex_thread_id)
+
+            for run in rounds:
                 events_path = Path(run.events_file) if run.events_file else self._dispatch_repo.events_path(run.run_id)
                 parsed_exec = parse_exec_events_file(events_path)
-                timeline = list(parsed_exec["timeline"])
+                timeline = [item.model_copy(deep=True) for item in parsed_exec["timeline"]]
                 command_count = max(run.command_count, parsed_exec["command_count"])
-                changed_files = list(dict.fromkeys([*run.changed_files, *parsed_exec["changed_files"]]))
+                raw_changed_files = [*run.changed_files, *parsed_exec["changed_files"]]
                 final_answer = run.final_answer or parsed_exec["final_answer"]
 
-                # 当 codex exec 事件流为空或精简、而对应 rollout 存在同轮轨迹时自动补全
-                if not timeline and rollout_detail and idx < len(rollout_detail.turns):
-                    rt = rollout_detail.turns[idx]
-                    timeline = rt.timeline
-                    command_count = max(command_count, rt.command_count)
-                    changed_files = list(dict.fromkeys([*changed_files, *rt.changed_files]))
-                    final_answer = final_answer or rt.final_answer
+                # 定位该轮对应的底层 rollout 轮次，用于补齐 codex exec 省略的 unified_diff 与行增删统计
+                rt: SessionTurn | None = None
+                if run.codex_thread_id:
+                    r_detail = get_rollout(run.codex_thread_id)
+                    seen_in_thread = thread_round_counts.get(run.codex_thread_id, 0)
+                    thread_round_counts[run.codex_thread_id] = seen_in_thread + 1
+                    base_offset = (
+                        first_round.prior_turn_count
+                        if run.codex_thread_id == first_round.origin_thread_id
+                        else 0
+                    )
+                    rt_idx = base_offset + seen_in_thread
+                    if r_detail is not None and rt_idx < len(r_detail.turns):
+                        rt = r_detail.turns[rt_idx]
+
+                if rt is not None:
+                    if not timeline:
+                        timeline = [item.model_copy(deep=True) for item in rt.timeline]
+                        command_count = max(command_count, rt.command_count)
+                        raw_changed_files.extend(rt.changed_files)
+                        final_answer = final_answer or rt.final_answer
+                    else:
+                        # 按归一化相对路径从 rollout 中回填缺失的 diff_preview 与 additions/deletions
+                        rollout_fc_queues: dict[str, list[FileChangeStep]] = {}
+                        for rt_item in rt.timeline:
+                            if rt_item.kind == "file_change" and rt_item.file_change is not None:
+                                key = _normalize_rel_path(rt_item.file_change.path, run.workspace).lower()
+                                rollout_fc_queues.setdefault(key, []).append(rt_item.file_change)
+
+                        for tl_item in timeline:
+                            if tl_item.kind == "file_change" and tl_item.file_change is not None:
+                                fc = tl_item.file_change
+                                key = _normalize_rel_path(fc.path, run.workspace).lower()
+                                queue = rollout_fc_queues.get(key)
+                                if queue and not fc.diff_preview:
+                                    donor = queue.pop(0)
+                                    fc.diff_preview = donor.diff_preview
+                                    fc.diff_truncated = donor.diff_truncated
+                                    fc.additions = donor.additions
+                                    fc.deletions = donor.deletions
+                        raw_changed_files.extend(rt.changed_files)
+
+                changed_files = _dedupe_changed_files(raw_changed_files, run.workspace)
 
                 turns.append(
                     SessionTurn(
-                        turn_index=run.round_number,
+                        turn_index=prior_added + run.round_number,
                         turn_id=run.run_id,
                         started_at=run.started_at,
                         completed_at=run.completed_at,
@@ -324,7 +407,9 @@ class MonitorService:
                         packet_id=run.packet_id,
                         allowed_files=run.allowed_files,
                         prompt=run.compiled_prompt,
-                        prompt_line_count=len(run.compiled_prompt.splitlines()),
+                        user_message=run.user_message,
+                        dispatch_mode=run.dispatch_mode,
+                        prompt_line_count=len((run.user_message or run.compiled_prompt).splitlines()),
                         status=run.status.value,
                         command_count=command_count,
                         file_count=len(changed_files),
@@ -336,12 +421,13 @@ class MonitorService:
                     )
                 )
 
+            summary = summary.model_copy(update={"turn_count": len(turns)})
             return SessionDetail(
                 summary=summary,
                 source_file=str(self._dispatch_repo.record_path(rounds[-1].run_id)),
                 delegation_doc_path=self._delegation_doc_path(),
                 turns=turns,
-                rate_limit_hint=rollout_detail.rate_limit_hint if rollout_detail else None,
+                rate_limit_hint=latest_rollout.rate_limit_hint if latest_rollout else None,
             )
 
         detail = self._session_repo.get_session_detail(session_id)

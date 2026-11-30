@@ -1,4 +1,6 @@
-import { X } from 'lucide-react';
+import { useState } from 'react';
+import { PanelLeftOpen, X } from 'lucide-react';
+import { ChatWorkspaceView } from './components/ChatWorkspaceView';
 import { DispatchView } from './components/DispatchView';
 import { SessionDetail } from './components/SessionDetail';
 import { SidebarTree } from './components/SidebarTree';
@@ -24,6 +26,8 @@ export function App() {
     callServerTool,
   });
 
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+
   if (connectionError) {
     return (
       <div className="ch-empty">
@@ -34,19 +38,36 @@ export function App() {
   }
 
   return (
-    <div className="ch-shell">
-      <SidebarTree
-        viewMode={harness.viewMode}
-        onChangeView={harness.setViewMode}
-        searchQuery={harness.searchQuery}
-        onChangeSearch={harness.updateSearchQuery}
-        groups={harness.snapshot?.project_groups ?? []}
-        selectedSessionId={harness.selectedSessionId}
-        onSelectSession={harness.selectSession}
-        runningCount={harness.snapshot?.running_dispatches ?? 0}
-      />
+    <div className={`ch-shell ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}>
+      {!sidebarCollapsed && (
+        <SidebarTree
+          viewMode={harness.viewMode}
+          onChangeView={harness.setViewMode}
+          searchQuery={harness.searchQuery}
+          onChangeSearch={harness.updateSearchQuery}
+          groups={harness.snapshot?.project_groups ?? []}
+          selectedSessionId={harness.selectedSessionId}
+          isNewChat={harness.isNewChat}
+          onSelectSession={harness.selectSession}
+          onNewChat={harness.startNewChat}
+          runningCount={harness.snapshot?.running_dispatches ?? 0}
+        />
+      )}
 
       <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, height: '100%' }}>
+        {sidebarCollapsed && harness.viewMode !== 'chat' && (
+          <div className="ch-sidebar-reopen-bar">
+            <button
+              type="button"
+              className="ch-btn ch-btn-xs"
+              onClick={() => setSidebarCollapsed(false)}
+            >
+              <PanelLeftOpen size={12} />
+              <span>展开历史对话侧边栏</span>
+            </button>
+          </div>
+        )}
+
         {harness.errorMessage && (
           <div className="ch-banner-err" role="alert">
             <span>{harness.errorMessage}</span>
@@ -59,6 +80,53 @@ export function App() {
               <X size={12} />
             </button>
           </div>
+        )}
+
+        {harness.viewMode === 'chat' && (
+          <ChatWorkspaceView
+            snapshot={harness.snapshot}
+            detail={harness.sessionDetail}
+            selectedSummary={harness.selectedSummary}
+            isNewChat={harness.isNewChat}
+            backgroundRunning={harness.backgroundRunning}
+            onReturnToRunning={harness.returnToRunningSession}
+            loading={harness.loadingDetail || !connected}
+            liveSync={harness.liveSync}
+            onToggleLiveSync={() => harness.setLiveSync((v) => !v)}
+            autoFollow={harness.autoFollow}
+            onToggleAutoFollow={harness.toggleAutoFollow}
+            onManualRefresh={() => {
+              void harness.refreshSnapshot();
+              if (!harness.isNewChat && harness.selectedSessionId) {
+                void harness.refreshDetail(harness.selectedSessionId, false);
+              }
+            }}
+            onOpenFile={(absPath) => {
+              void openWorkspaceFile(absPath);
+            }}
+            onSelectSession={harness.selectSession}
+            onNewChat={harness.startNewChat}
+            onSwitchToDispatchForm={harness.switchChatToDispatchForm}
+            onSwitchToMonitor={() => harness.setViewMode('monitor')}
+            onCancelRun={(runId) => {
+              void harness.cancelRun(runId);
+            }}
+            cancelPhase={harness.cancelRequest?.runId === harness.sessionDetail?.summary.run_id
+              ? harness.cancelRequest?.phase
+              : undefined}
+            chatDraftText={harness.chatDraftText}
+            onChangeChatDraft={harness.setChatDraftText}
+            chatOptions={harness.chatOptions}
+            onChangeChatOptions={harness.setChatOptions}
+            submittingChat={harness.submittingChat}
+            pendingChatMessage={harness.pendingChatMessage}
+            onSubmitChat={(overrideText) => {
+              void harness.submitChatTask(overrideText);
+            }}
+            codexAvailable={harness.snapshot?.codex_cli_available ?? true}
+            sidebarCollapsed={sidebarCollapsed}
+            onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+          />
         )}
 
         {harness.viewMode === 'monitor' && (
@@ -82,6 +150,7 @@ export function App() {
               void openWorkspaceFile(absPath);
             }}
             onSelectSession={harness.selectSession}
+            onOpenInChat={() => harness.setViewMode('chat')}
             onNewDispatch={() => {
               harness.resetDispatchDraft();
               harness.setViewMode('dispatch');
@@ -126,6 +195,7 @@ export function App() {
             onSubmit={(dryRun) => {
               void harness.submitDispatch(dryRun);
             }}
+            onSwitchToChat={() => harness.setViewMode('chat')}
             codexAvailable={harness.snapshot?.codex_cli_available ?? true}
           />
         )}

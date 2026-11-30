@@ -81,6 +81,20 @@ def _truncate_text(text: str, limit: int) -> tuple[str, bool]:
     return text[:limit] + "\n... [内容已截断]", True
 
 
+def _count_unified_diff_lines(diff_text: str) -> tuple[int, int]:
+    """统计 Unified Diff 的新增与删除行数（在截断前统计以保持精确）。"""
+    if not diff_text:
+        return 0, 0
+    additions = 0
+    deletions = 0
+    for line in diff_text.splitlines():
+        if line.startswith("+") and not line.startswith("+++"):
+            additions += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            deletions += 1
+    return additions, deletions
+
+
 def _extract_text_blocks(content: Any) -> str:
     """从 Codex 消息 content 列表或字符串中提取纯文本。"""
     if isinstance(content, str):
@@ -240,6 +254,7 @@ def parse_exec_events_file(events_path: Path) -> dict[str, Any]:
         }
 
     seq = 0
+    agent_msg_indices: list[int] = []
     with events_path.open("r", encoding="utf-8", errors="replace") as handle:
         for raw_line in handle:
             line = raw_line.strip()
@@ -308,6 +323,7 @@ def parse_exec_events_file(events_path: Path) -> dict[str, Any]:
                             if fpath and fpath not in changed_files:
                                 changed_files.append(fpath)
                             diff_raw = str(ch.get("diff") or ch.get("unified_diff") or "")
+                            additions, deletions = _count_unified_diff_lines(diff_raw)
                             diff_preview, diff_trunc = _truncate_text(diff_raw, _MAX_DIFF_PREVIEW)
                             seq += 1
                             timeline.append(
@@ -320,6 +336,8 @@ def parse_exec_events_file(events_path: Path) -> dict[str, Any]:
                                         change_type=str(ch.get("kind") or ch.get("type") or "update"),
                                         diff_preview=diff_preview,
                                         diff_truncated=diff_trunc,
+                                        additions=additions,
+                                        deletions=deletions,
                                     ),
                                 )
                             )
@@ -333,7 +351,12 @@ def parse_exec_events_file(events_path: Path) -> dict[str, Any]:
                     if text_val:
                         final_answer = text_val
                         seq += 1
-                        timeline.append(TimelineItem(id=f"msg-{seq}", kind="final_answer", timestamp=ts, text=text_val))
+                        # NOTE: 多次 agent_message 时中间内容作为进展叙述保留，仅最后一条标记为最终答复
+                        agent_msg_indices.append(len(timeline))
+                        timeline.append(TimelineItem(id=f"msg-{seq}", kind="narration", timestamp=ts, text=text_val))
+
+    if agent_msg_indices:
+        timeline[agent_msg_indices[-1]].kind = "final_answer"
 
     return {
         "timeline": timeline,
@@ -592,6 +615,7 @@ class SessionRepository:
                                     if include_detail and isinstance(meta, dict):
                                         seq += 1
                                         diff_raw = str(meta.get("unified_diff") or "")
+                                        additions, deletions = _count_unified_diff_lines(diff_raw)
                                         diff_preview, diff_trunc = _truncate_text(diff_raw, _MAX_DIFF_PREVIEW)
                                         turn.timeline.append(
                                             TimelineItem(
@@ -603,6 +627,8 @@ class SessionRepository:
                                                     change_type=str(meta.get("type") or "update"),
                                                     diff_preview=diff_preview,
                                                     diff_truncated=diff_trunc,
+                                                    additions=additions,
+                                                    deletions=deletions,
                                                 ),
                                             )
                                         )

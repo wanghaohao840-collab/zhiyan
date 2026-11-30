@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import threading
 import time
@@ -18,6 +19,7 @@ from codex_harness.repository.dispatch_repository import DispatchRepository
 from codex_harness.repository.packet_repository import PacketRepository
 from codex_harness.repository.session_repository import (
     SessionRepository,
+    _make_title_from_prompt,
     derive_project_name,
     parse_exec_events_file,
 )
@@ -27,6 +29,7 @@ from codex_harness.schema.contracts import (
     DispatchRoundRecord,
     RoutingDecision,
     RoutingRequest,
+    SessionDetail,
     SpecInferenceRequest,
     SpecInferenceResult,
     TaskPacketInfo,
@@ -158,6 +161,35 @@ class DispatchService:
             ]
         )
         return "\n".join(lines).strip() + "\n"
+
+    def compile_chat_prompt(
+        self,
+        user_message: str,
+        routing: RoutingDecision,
+        workspace: Path,
+        allowed_files: list[str],
+        forbidden_paths: list[str],
+        packet_rel_path: str | None,
+    ) -> str:
+        """为对话式任务执行构造精简自然的 Prompt，仅在只读或绑定任务包时附加必要硬边界。"""
+        body = user_message.strip()
+        constraints: list[str] = []
+        if packet_rel_path:
+            constraints.append(f"- Bound Task Packet: `{packet_rel_path}` (workspace: `{workspace}`)")
+        if routing.sandbox == SandboxMode.READ_ONLY:
+            constraints.append("- Read-only mode: Do NOT modify any repository files. Provide concrete findings with file paths and line numbers.")
+        elif allowed_files:
+            constraints.append(
+                f"- Strict scope: ONLY create or modify files inside `{workspace}` matching: "
+                + ", ".join(f"`{path}`" for path in allowed_files)
+            )
+        if forbidden_paths and routing.sandbox != SandboxMode.READ_ONLY:
+            constraints.append(
+                "- Never modify protected paths: " + ", ".join(f"`{path}`" for path in forbidden_paths)
+            )
+        if not constraints:
+            return body + "\n"
+        return f"{body}\n\n---\nExecution Constraints:\n" + "\n".join(constraints) + "\n"
 
     def _build_codex_command(
         self,
@@ -385,15 +417,165 @@ class DispatchService:
     def preview_spec(self, req: DispatchRequest) -> SpecInferenceResult:
         """Resolve the same effective specification used by dry runs and execution."""
         workspace, previous = self._dispatch_context(req)
+        if req.dispatch_mode == "chat":
+            origin_detail = (
+                self._session_repo.get_session_detail(req.resume_codex_thread_id)
+                if previous is None and req.resume_codex_thread_id and self._session_repo is not None
+                else None
+            )
+            spec, _, _ = self._resolve_chat_spec(req, workspace, previous, origin_detail)
+            return spec
         spec, _, _ = self._resolve_spec(req, workspace, previous)
         return spec
 
+    def _resolve_chat_spec(
+        self,
+        req: DispatchRequest,
+        workspace: Path,
+        previous: DispatchRoundRecord | None,
+        origin_detail: SessionDetail | None,
+    ) -> tuple[SpecInferenceResult, TaskPacketInfo | None, list[str]]:
+        """解析对话式任务执行规格：保持自然语言语义，同时严格保留任务包边界与 AGENTS.md 路由规则。"""
+        chat_text = (req.user_message or req.objective or req.title).strip()
+        if not chat_text:
+            raise ValueError("请输入要发送给 Codex 的任务说明。")
+
+        preflight_warnings: list[str] = []
+        requested_files = req.allowed_files
+        forbidden_raw = list(req.forbidden_paths) or [".env", "auth.json"]
+        packet: TaskPacketInfo | None = None
+        packet_path = req.packet_path
+
+        if previous is not None and previous.packet_id is not None:
+            if workspace != Path(previous.workspace).resolve() or not previous.packet_path:
+                raise ValueError("A task packet follow-up must use its original workspace and task packet")
+            packet_path = packet_path or previous.packet_path
+            if requested_files is None:
+                requested_files = previous.allowed_files
+
+        if packet_path:
+            packet_repo = PacketRepository(workspace)
+            packet = packet_repo.find_packet(packet_path)
+            if packet is None:
+                raise ValueError(f"Task packet not found: {packet_path!r}")
+            if previous is not None and previous.packet_id is not None and (
+                packet.packet_id != previous.packet_id or packet.relative_path != previous.packet_path
+            ):
+                raise ValueError("A task packet follow-up cannot change its bound task packet")
+            if packet.unmet_dependencies:
+                raise ValueError(
+                    f"Task packet {packet.packet_id} has unmet dependencies: {', '.join(packet.unmet_dependencies)}"
+                )
+
+        if packet is not None:
+            allowed_files = self._scope_service.constrain_packet_allowed_files(
+                workspace, packet.allowed_files, requested_files
+            )
+        else:
+            allowed_files = self._scope_service.validate_allowed_files(workspace, requested_files or [])
+        forbidden_paths = self._scope_service.validate_forbidden_paths(workspace, forbidden_raw)
+        empty_packet_scope = packet is not None and not allowed_files
+        if empty_packet_scope:
+            preflight_warnings.append("任务包的有效改动范围为空，本轮使用只读沙箱。")
+
+        lower_text = chat_text.lower()
+        sug_ownership = req.involves_ownership_check
+        sug_concurrency = req.involves_concurrency_or_lease
+        sug_cross_store = req.involves_cross_store_or_rollback
+        sug_complex = req.is_complex
+        sug_task_type = req.task_type
+
+        if req.auto_infer:
+            if sug_ownership is None:
+                sug_ownership = any(kw in lower_text for kw in ("归属", "越权", "权限", "鉴权", "idor"))
+            if sug_concurrency is None:
+                sug_concurrency = any(
+                    kw in lower_text for kw in ("并发", "竞态", "租约", "lease", "死锁", "重试", "幂等", "事务", "transaction")
+                )
+            if sug_cross_store is None:
+                sug_cross_store = any(
+                    kw in lower_text for kw in ("跨存储", "回滚", "回退", "一致性", "qdrant", "neo4j", "迁移", "migration")
+                )
+            if sug_complex is None:
+                sug_complex = bool(sug_concurrency or sug_cross_store)
+
+            if sug_task_type is None:
+                explicit_write = req.sandbox_override in (SandboxMode.WORKSPACE_WRITE, SandboxMode.DANGER_FULL_ACCESS)
+                is_review = bool(
+                    re.search(r"(?:^|\n)\s*(?:review\b|audit\b|审查|审计|复核)", lower_text)
+                    or any(phrase in lower_text for phrase in ("只读审查", "独立审查", "独立复核", "read-only review"))
+                )
+                if is_review and not explicit_write:
+                    sug_task_type = TaskType.REVIEW_CONCURRENCY
+                elif sug_concurrency or any(kw in lower_text for kw in ("修复", "缺陷", "bug", "竞态", "事务")):
+                    sug_task_type = TaskType.IMPLEMENT_TRANSACTION
+                elif any(kw in lower_text for kw in ("整理日志", "更新进度", "文档整理")):
+                    sug_task_type = TaskType.CHORE
+                else:
+                    sug_task_type = TaskType.IMPLEMENT_GENERAL
+
+        routing = self._routing_service.resolve(
+            RoutingRequest(
+                task_type=sug_task_type or TaskType.IMPLEMENT_GENERAL,
+                involves_ownership_check=bool(sug_ownership),
+                involves_concurrency_or_lease=bool(sug_concurrency),
+                involves_cross_store_or_rollback=bool(sug_cross_store),
+                is_complex=bool(sug_complex),
+                model_override=req.model_override,
+                effort_override=req.effort_override,
+                sandbox_override=SandboxMode.READ_ONLY if empty_packet_scope else req.sandbox_override,
+            )
+        )
+        if routing.fallback_note:
+            preflight_warnings.append(routing.fallback_note)
+
+        explicit_title = strip_followup_prefix(req.title)
+        if explicit_title:
+            clean_title = explicit_title
+        elif previous is not None:
+            clean_title = previous.title
+        elif origin_detail is not None and origin_detail.summary.title:
+            clean_title = origin_detail.summary.title
+        else:
+            clean_title = _make_title_from_prompt(chat_text, "对话任务")
+
+        spec = SpecInferenceResult(
+            suggested_title=clean_title,
+            suggested_task_type=routing.task_type,
+            suggested_involves_ownership_check=bool(sug_ownership),
+            suggested_involves_concurrency_or_lease=bool(sug_concurrency),
+            suggested_involves_cross_store_or_rollback=bool(sug_cross_store),
+            suggested_is_complex=bool(sug_complex),
+            objective=chat_text,
+            acceptance_criteria=list(req.acceptance_criteria),
+            allowed_files=allowed_files,
+            forbidden_paths=forbidden_paths,
+            verification_commands=list(req.verification_commands),
+            rationale=routing.rationale,
+            routing_preview=routing,
+        )
+        return spec, packet, preflight_warnings
+
     def dispatch(self, req: DispatchRequest) -> DispatchResponse:
         """执行前置门禁校验、持久化派单记录，并在非 dry_run 模式下后台拉起 Codex。"""
-        if not any((strip_followup_prefix(req.title), req.plan_doc_path, req.packet_path, req.resume_run_id, req.resume_codex_thread_id)):
+        is_chat = req.dispatch_mode == "chat"
+        chat_text = (req.user_message or req.objective or req.title).strip() if is_chat else ""
+        if is_chat:
+            if not chat_text:
+                raise ValueError("请输入要发送给 Codex 的任务说明。")
+        elif not any((strip_followup_prefix(req.title), req.plan_doc_path, req.packet_path, req.resume_run_id, req.resume_codex_thread_id)):
             raise ValueError("请至少填写派单标题或选择一份仓库方案文档。")
+
         workspace, previous = self._dispatch_context(req)
-        spec, packet, preflight_warnings = self._resolve_spec(req, workspace, previous)
+        origin_detail = (
+            self._session_repo.get_session_detail(req.resume_codex_thread_id)
+            if previous is None and req.resume_codex_thread_id and self._session_repo is not None
+            else None
+        )
+        if is_chat:
+            spec, packet, preflight_warnings = self._resolve_chat_spec(req, workspace, previous, origin_detail)
+        else:
+            spec, packet, preflight_warnings = self._resolve_spec(req, workspace, previous)
         if not spec.objective:
             raise ValueError("缺少派单目标（objective），请填写目标描述或启用 auto_infer 自动推导。")
 
@@ -407,6 +589,8 @@ class DispatchService:
         round_number = 1
         resume_thread_id = req.resume_codex_thread_id
         inherited_parent_thread_id: str | None = None
+        origin_thread_id: str | None = None
+        prior_turn_count = 0
         if previous is not None:
             session_id = previous.session_id
             existing_rounds = self._dispatch_repo.list_by_session(session_id)
@@ -415,19 +599,35 @@ class DispatchService:
                 (r.parent_thread_id for r in reversed(existing_rounds) if r.parent_thread_id),
                 None,
             )
+            origin_thread_id = existing_rounds[0].origin_thread_id if existing_rounds else previous.origin_thread_id
+            prior_turn_count = existing_rounds[0].prior_turn_count if existing_rounds else previous.prior_turn_count
             if not resume_thread_id:
                 resume_thread_id = previous.codex_thread_id
+        elif req.resume_codex_thread_id:
+            # 续接本机 Codex 原生历史会话时记录其原始线程与既有轮次数，保证历史对话不丢失
+            origin_thread_id = req.resume_codex_thread_id
+            prior_turn_count = len(origin_detail.turns) if origin_detail is not None else 0
 
         packet_path = packet.relative_path if packet is not None else req.plan_doc_path
-        compiled_prompt = self.compile_dispatch_prompt(
-            req=effective_req,
-            routing=routing,
-            workspace=workspace,
-            allowed_files=spec.allowed_files,
-            forbidden_paths=spec.forbidden_paths,
-            verification_commands=spec.verification_commands,
-            packet_rel_path=packet_path,
-        )
+        if is_chat:
+            compiled_prompt = self.compile_chat_prompt(
+                user_message=chat_text,
+                routing=routing,
+                workspace=workspace,
+                allowed_files=spec.allowed_files,
+                forbidden_paths=spec.forbidden_paths,
+                packet_rel_path=packet_path,
+            )
+        else:
+            compiled_prompt = self.compile_dispatch_prompt(
+                req=effective_req,
+                routing=routing,
+                workspace=workspace,
+                allowed_files=spec.allowed_files,
+                forbidden_paths=spec.forbidden_paths,
+                verification_commands=spec.verification_commands,
+                packet_rel_path=packet_path,
+            )
 
         codex_bin = resolve_codex_executable()
         cmd_preview = self._build_codex_command(
@@ -460,10 +660,14 @@ class DispatchService:
             run_id=run_id,
             session_id=session_id,
             round_number=round_number,
+            dispatch_mode=req.dispatch_mode,
+            user_message=chat_text if is_chat else (req.user_message or None),
+            origin_thread_id=origin_thread_id,
+            prior_turn_count=prior_turn_count,
             title=spec.suggested_title,
             workspace=str(workspace),
             project_name=derive_project_name(str(workspace)),
-            source_agent="Antigravity",
+            source_agent="User" if is_chat else "Antigravity",
             source_model=req.source_model,
             routing=routing,
             packet_id=packet.packet_id if packet is not None else None,
@@ -490,6 +694,7 @@ class DispatchService:
         )
         worker.start()
 
+        total_turn = prior_turn_count + round_number
         return DispatchResponse(
             run_id=run_id,
             session_id=session_id,
@@ -498,7 +703,7 @@ class DispatchService:
             preflight_warnings=preflight_warnings,
             compiled_prompt=compiled_prompt,
             codex_command_preview=cmd_preview,
-            message=f"已向 Codex ({routing.model} · {routing.effort.value}) 派发第 {round_number} 轮任务，可在右侧 Codex Harness 面板实时监控。",
+            message=f"已向 Codex ({routing.model} · {routing.effort.value}) 发送第 {total_turn} 轮任务，可在 Codex Monitor 面板实时查看反馈。",
         )
 
     @staticmethod

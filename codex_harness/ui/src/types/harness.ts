@@ -3,7 +3,15 @@
  */
 
 export type ScopeAuditStatus = 'unchecked' | 'clean' | 'violation' | 'warning';
-export type HarnessViewMode = 'monitor' | 'packets' | 'dispatch';
+export type HarnessViewMode = 'chat' | 'monitor' | 'packets' | 'dispatch';
+export type ChatSandboxOption = 'workspace-write' | 'read-only' | 'danger-full-access';
+export type ChatModelPreset = 'auto' | 'sol-medium' | 'sol-high' | 'astra-high';
+
+export interface ChatComposerOptions {
+  sandbox: ChatSandboxOption;
+  modelPreset: ChatModelPreset;
+  workspace: string;
+}
 
 export interface ScopeAuditResult {
   status: ScopeAuditStatus;
@@ -31,6 +39,8 @@ export interface FileChangeStep {
   change_type: string;
   diff_preview: string;
   diff_truncated: boolean;
+  additions?: number;
+  deletions?: number;
 }
 
 export interface SubAgentStep {
@@ -67,6 +77,8 @@ export interface SessionTurn {
   packet_id?: string | null;
   allowed_files: string[];
   prompt: string;
+  user_message?: string | null;
+  dispatch_mode?: 'explicit' | 'chat' | null;
   prompt_line_count: number;
   status: string;
   command_count: number;

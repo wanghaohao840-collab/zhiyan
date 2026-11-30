@@ -122,8 +122,8 @@ class CodexHarnessMcpServer:
                         "session_id": {"type": "string", "description": "可选：初始聚焦的会话或派单 ID"},
                         "view": {
                             "type": "string",
-                            "enum": ["monitor", "packets", "dispatch"],
-                            "description": "可选：初始标签视图",
+                            "enum": ["chat", "monitor", "packets", "dispatch"],
+                            "description": "可选：初始标签视图（chat 对话执行 / monitor 监控轨迹 / dispatch 表单派单 / packets 任务包）",
                         },
                     },
                 },
@@ -323,7 +323,7 @@ class CodexHarnessMcpServer:
                     if first_sessions:
                         initial_session_id = first_sessions[0].session_id
                 payload = {
-                    "view": args.get("view") or "monitor",
+                    "view": args.get("view") or "chat",
                     "selected_session_id": initial_session_id,
                     "snapshot": snapshot.model_dump(),
                 }

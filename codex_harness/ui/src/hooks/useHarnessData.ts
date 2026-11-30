@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  ChatComposerOptions,
   DashboardSnapshot,
   DispatchFormDraft,
   DispatchResponsePayload,
@@ -38,6 +39,66 @@ export const EMPTY_DISPATCH_DRAFT: DispatchFormDraft = {
   resume_run_id: '',
   resume_codex_thread_id: '',
 };
+
+export const DEFAULT_CHAT_OPTIONS: ChatComposerOptions = {
+  sandbox: 'workspace-write',
+  modelPreset: 'auto',
+  workspace: '',
+};
+
+function buildChatDispatchPayload(
+  message: string,
+  options: ChatComposerOptions,
+  activeSession: {
+    workspace?: string;
+    run_id?: string | null;
+    codex_thread_id?: string | null;
+    packet_path?: string | null;
+  } | null,
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    dispatch_mode: 'chat',
+    user_message: message.trim(),
+    objective: message.trim(),
+    sandbox_override: options.sandbox,
+    auto_infer: options.modelPreset === 'auto',
+    dry_run: false,
+  };
+
+  if (options.modelPreset === 'sol-medium') {
+    payload.task_type = 'implement_general';
+    payload.model_override = 'gpt-6.2-sol';
+    payload.effort_override = 'medium';
+  } else if (options.modelPreset === 'sol-high') {
+    payload.task_type = 'implement_transaction';
+    payload.model_override = 'gpt-6.2-sol';
+    payload.effort_override = 'high';
+  } else if (options.modelPreset === 'astra-high') {
+    payload.task_type = 'review_concurrency';
+    payload.model_override = 'gpt-6.2-astra';
+    payload.effort_override = 'high';
+    payload.sandbox_override = 'read-only';
+  }
+
+  if (activeSession) {
+    if (activeSession.workspace && activeSession.workspace !== '未知路径') {
+      payload.workspace = activeSession.workspace;
+    }
+    if (activeSession.run_id) {
+      payload.resume_run_id = activeSession.run_id;
+    }
+    if (activeSession.codex_thread_id) {
+      payload.resume_codex_thread_id = activeSession.codex_thread_id;
+    }
+    if (activeSession.packet_path) {
+      payload.packet_path = activeSession.packet_path;
+    }
+  } else if (options.workspace.trim()) {
+    payload.workspace = options.workspace.trim();
+  }
+
+  return payload;
+}
 
 function stripFollowUpPrefix(raw: string): string {
   return raw.replace(/^(?:续轮派单\s*[:：]\s*)+/, '').trim();
@@ -89,13 +150,18 @@ export function useHarnessData({
   initialPayload,
   callServerTool,
 }: UseHarnessDataParams) {
-  const [viewMode, setViewMode] = useState<HarnessViewMode>('monitor');
+  const [viewMode, setViewMode] = useState<HarnessViewMode>('chat');
   const [searchQuery, setSearchQuery] = useState('');
   const [liveSync, setLiveSync] = useState(true);
   const [autoFollow, setAutoFollow] = useState(true);
 
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [isNewChat, setIsNewChat] = useState(false);
+  const [chatDraftText, setChatDraftText] = useState('');
+  const [chatOptions, setChatOptions] = useState<ChatComposerOptions>(DEFAULT_CHAT_OPTIONS);
+  const [submittingChat, setSubmittingChat] = useState(false);
+  const [pendingChatMessage, setPendingChatMessage] = useState<string | null>(null);
   const [loadedDetail, setLoadedDetail] = useState<{
     requestedSessionId: string;
     detail: SessionDetail;
@@ -119,6 +185,10 @@ export function useHarnessData({
   const pendingSnapshotQueryRef = useRef<string | null>(null);
   const specInFlightRef = useRef<Promise<SpecInferenceResult> | null>(null);
   const selectedIdRef = useRef<string | null>(null);
+  const viewModeRef = useRef<HarnessViewMode>(viewMode);
+  viewModeRef.current = viewMode;
+  const isNewChatRef = useRef(isNewChat);
+  isNewChatRef.current = isNewChat;
   const selectionModeRef = useRef<SessionSelectionMode>('auto');
   const autoFollowRef = useRef(autoFollow);
   autoFollowRef.current = autoFollow;
@@ -171,6 +241,7 @@ export function useHarnessData({
       selectedIdRef.current = targetId;
       selectionModeRef.current = nextMode;
       setSelectedSessionId(targetId);
+      setIsNewChat(false);
     }
   }, [initialPayload]);
 
@@ -298,7 +369,9 @@ export function useHarnessData({
     if (!connected || !liveSync) return;
     const timer = window.setInterval(() => {
       void refreshSnapshot();
-      if (viewMode === 'monitor' && selectedIdRef.current) {
+      const watchingSession =
+        viewMode === 'monitor' || (viewMode === 'chat' && !isNewChatRef.current);
+      if (watchingSession && selectedIdRef.current) {
         void refreshDetail(selectedIdRef.current, false);
       }
     }, 2800);
@@ -337,12 +410,16 @@ export function useHarnessData({
   );
 
   const applySelectedSession = useCallback(
-    (sessionId: string, mode: SessionSelectionMode) => {
+    (sessionId: string, mode: SessionSelectionMode, targetView?: 'chat' | 'monitor') => {
       const prevId = selectedIdRef.current;
       selectedIdRef.current = sessionId;
       selectionModeRef.current = mode;
       setSelectedSessionId(sessionId);
-      setViewMode('monitor');
+      setIsNewChat(false);
+      setPendingChatMessage(null);
+      const resolvedView =
+        targetView ?? (viewModeRef.current === 'monitor' ? 'monitor' : 'chat');
+      setViewMode(resolvedView);
       setErrorMessage(null);
 
       const cached = detailCoordinatorRef.current?.getCached(sessionId) ?? null;
@@ -369,6 +446,13 @@ export function useHarnessData({
     },
     [applySelectedSession],
   );
+
+  const startNewChat = useCallback(() => {
+    setIsNewChat(true);
+    setPendingChatMessage(null);
+    setViewMode('chat');
+    setErrorMessage(null);
+  }, []);
 
   const returnToRunningSession = useCallback(
     (sessionId: string) => {
@@ -452,7 +536,7 @@ export function useHarnessData({
         });
         setLastDispatchResult(res);
         if (!dryRun) {
-          applySelectedSession(res.session_id, 'auto');
+          applySelectedSession(res.session_id, 'auto', 'monitor');
           await refreshSnapshot();
           await refreshDetail(res.session_id, true);
         }
@@ -495,9 +579,66 @@ export function useHarnessData({
     [snapshot, selectedSessionId],
   );
 
+  const submitChatTask = useCallback(
+    async (overrideText?: string) => {
+      const text = (overrideText ?? chatDraftText).trim();
+      if (!text || submittingChat) return;
+
+      const activeSummary = isNewChatRef.current ? null : (sessionDetail?.summary ?? selectedSummary);
+      const payload = buildChatDispatchPayload(text, chatOptions, activeSummary);
+
+      setSubmittingChat(true);
+      setPendingChatMessage(text);
+      setErrorMessage(null);
+      try {
+        const res = await callServerTool<DispatchResponsePayload>('app_create_dispatch', payload);
+        setChatDraftText('');
+        applySelectedSession(res.session_id, 'auto', 'chat');
+        await refreshSnapshot();
+        await refreshDetail(res.session_id, true);
+      } catch (err: unknown) {
+        setPendingChatMessage(null);
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSubmittingChat(false);
+      }
+    },
+    [
+      chatDraftText,
+      submittingChat,
+      sessionDetail,
+      selectedSummary,
+      chatOptions,
+      callServerTool,
+      applySelectedSession,
+      refreshSnapshot,
+      refreshDetail,
+    ],
+  );
+
+  const switchChatToDispatchForm = useCallback(() => {
+    const activeSummary = isNewChatRef.current ? null : (sessionDetail?.summary ?? selectedSummary);
+    const draftPrompt = chatDraftText.trim();
+    const firstLine = draftPrompt.split(/\r?\n/)[0]?.trim().slice(0, 120) ?? '';
+    setShowGeneratedSpec(false);
+    changeDispatchDraft({
+      ...EMPTY_DISPATCH_DRAFT,
+      title: activeSummary ? stripFollowUpPrefix(activeSummary.title) : firstLine,
+      objective: draftPrompt || null,
+      workspace:
+        activeSummary?.workspace && activeSummary.workspace !== '未知路径'
+          ? activeSummary.workspace
+          : chatOptions.workspace,
+      packet_path: activeSummary?.packet_path ?? '',
+      resume_run_id: activeSummary?.run_id ?? '',
+      resume_codex_thread_id: activeSummary?.codex_thread_id ?? '',
+    });
+    setViewMode('dispatch');
+  }, [chatDraftText, chatOptions.workspace, sessionDetail, selectedSummary, changeDispatchDraft]);
+
   const backgroundRunning = useMemo(
-    () => resolveBackgroundRunningInfo(snapshot, selectedSessionId),
-    [snapshot, selectedSessionId],
+    () => resolveBackgroundRunningInfo(snapshot, isNewChat ? null : selectedSessionId),
+    [snapshot, selectedSessionId, isNewChat],
   );
 
   return {
@@ -516,6 +657,16 @@ export function useHarnessData({
     selectedSummary,
     backgroundRunning,
     selectSession,
+    startNewChat,
+    isNewChat,
+    chatDraftText,
+    setChatDraftText,
+    chatOptions,
+    setChatOptions,
+    submittingChat,
+    pendingChatMessage,
+    submitChatTask,
+    switchChatToDispatchForm,
     returnToRunningSession,
     sessionDetail,
     loadingDetail,

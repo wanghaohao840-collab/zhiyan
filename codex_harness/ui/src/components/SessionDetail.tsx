@@ -6,6 +6,7 @@ import {
   FileCode2,
   FileText,
   GitBranch,
+  MessageSquare,
   MessageSquarePlus,
   Plus,
   RefreshCw,
@@ -42,6 +43,7 @@ interface SessionDetailProps {
   onManualRefresh: () => void;
   onOpenFile: (absPath: string) => void;
   onSelectSession: (sessionId: string) => void;
+  onOpenInChat: () => void;
   onNewDispatch: () => void;
   onFollowUpDispatch: (detail: SessionDetailType) => void;
   onCancelRun: (runId: string) => void;
@@ -583,6 +585,7 @@ export function SessionDetail({
   onManualRefresh,
   onOpenFile,
   onSelectSession,
+  onOpenInChat,
   onNewDispatch,
   onFollowUpDispatch,
   onCancelRun,
@@ -703,6 +706,16 @@ export function SessionDetail({
               <span>{cancelPending ? '已请求中止，等待退出' : cancelPhase === 'sending' ? '正在请求中止' : '中止'}</span>
             </button>
           )}
+
+          <button
+            type="button"
+            className="ch-btn ch-btn-xs"
+            onClick={onOpenInChat}
+            title="在对话执行界面中继续当前会话"
+          >
+            <MessageSquare size={11} />
+            <span>对话</span>
+          </button>
 
           <button type="button" className="ch-btn ch-btn-xs ch-btn-primary" onClick={onNewDispatch}>
             <Plus size={12} />

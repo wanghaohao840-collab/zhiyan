@@ -1,4 +1,4 @@
-import { Eye, FileText, RotateCcw, Send, ShieldCheck, Sparkles } from 'lucide-react';
+import { Eye, FileText, MessageSquare, RotateCcw, Send, ShieldCheck, Sparkles } from 'lucide-react';
 import type {
   DispatchFormDraft,
   DispatchResponsePayload,
@@ -27,6 +27,7 @@ interface DispatchViewProps {
   submitting: boolean;
   lastResult: DispatchResponsePayload | null;
   onSubmit: (dryRun: boolean) => void;
+  onSwitchToChat: () => void;
   codexAvailable: boolean;
 }
 
@@ -46,6 +47,7 @@ export function DispatchView({
   submitting,
   lastResult,
   onSubmit,
+  onSwitchToChat,
   codexAvailable,
 }: DispatchViewProps) {
   const update = <K extends keyof DispatchFormDraft>(key: K, value: DispatchFormDraft[K]) => {
@@ -62,6 +64,15 @@ export function DispatchView({
           </div>
         </div>
         <div className="ch-topbar-controls">
+          <button
+            type="button"
+            className="ch-btn ch-btn-xs"
+            onClick={onSwitchToChat}
+            title="切换到对话式任务执行界面"
+          >
+            <MessageSquare size={11} />
+            <span>对话执行</span>
+          </button>
           <button
             type="button"
             className="ch-btn ch-btn-xs ch-btn-primary"

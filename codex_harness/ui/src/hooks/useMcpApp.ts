@@ -9,7 +9,7 @@ import { toFileUri } from '../utils/format';
 import { resolveEffectiveTheme, type EffectiveTheme } from '../utils/theme';
 
 export interface InitialToolPayload {
-  view?: 'monitor' | 'packets' | 'dispatch';
+  view?: 'chat' | 'monitor' | 'packets' | 'dispatch';
   selected_session_id?: string | null;
   snapshot?: unknown;
   run_id?: string;

@@ -1258,3 +1258,316 @@ def test_install_plugin_generates_valid_bundle(tmp_path: Path) -> None:
     assert (target / "skills" / "codex-harness" / "SKILL.md").exists()
     assert Path(result["app_html"]).stat().st_size > 10_000
 
+
+def test_chat_mode_dispatch_preserves_prior_codex_turns_and_enriches_file_diffs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """对话模式续接本机 Codex 历史会话时，应保留全部既有对话轮次并回填文件 Diff 与增删行数。"""
+    ws = tmp_path / "repo"
+    (ws / "pilot" / "celery_import").mkdir(parents=True)
+    target_file = ws / "pilot" / "celery_import" / "scenarios.py"
+    target_file.write_text("x = 1\n", encoding="utf-8")
+
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir()
+    data_dir = tmp_path / "data"
+    orig_thread_id = "native-chat-thread-001"
+    rollout = sessions_dir / f"rollout-2026-11-30T10-00-00-{orig_thread_id}.jsonl"
+
+    prior_lines = [
+        {
+            "timestamp": "2026-11-30T02:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": orig_thread_id,
+                "cwd": str(ws),
+                "originator": "Codex Desktop",
+                "thread_source": "user",
+            },
+        },
+        {
+            "timestamp": "2026-11-30T02:00:01Z",
+            "type": "turn_context",
+            "payload": {"turn_id": "t1", "model": "gpt-6.2-sol", "effort": "high", "cwd": str(ws)},
+        },
+        {
+            "timestamp": "2026-11-30T02:00:02Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "t1",
+                "item": {"type": "UserMessage", "content": [{"type": "text", "text": "验证知研后台 Redis + Celery"}]},
+            },
+        },
+        {
+            "timestamp": "2026-11-30T02:00:05Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "t1",
+                "item": {
+                    "type": "FileChange",
+                    "changes": {
+                        str(target_file): {
+                            "type": "update",
+                            "unified_diff": "@@ -1,2 +1,4 @@\n-old_line\n+new_1\n+new_2\n+new_3\n",
+                        }
+                    },
+                },
+            },
+        },
+        {
+            "timestamp": "2026-11-30T02:00:06Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "t1",
+                "duration_ms": 4000,
+                "last_agent_message": "第一轮核对完成。",
+            },
+        },
+        {
+            "timestamp": "2026-11-30T02:05:00Z",
+            "type": "turn_context",
+            "payload": {"turn_id": "t2", "model": "gpt-6.2-sol", "effort": "high", "cwd": str(ws)},
+        },
+        {
+            "timestamp": "2026-11-30T02:05:01Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "t2",
+                "item": {"type": "UserMessage", "content": [{"type": "text", "text": "补充写锁故障复现检查"}]},
+            },
+        },
+        {
+            "timestamp": "2026-11-30T02:05:05Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "t2",
+                "duration_ms": 3000,
+                "last_agent_message": "第二轮故障检查完成。",
+            },
+        },
+    ]
+    rollout.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in prior_lines) + "\n", encoding="utf-8")
+
+    server = build_default_server(workspace=ws, data_dir=data_dir, session_roots=[sessions_dir])
+
+    # 先验证原有 rollout 精确统计 +3 -1 行数
+    initial_detail = server.call_tool("app_get_session_detail", {"session_id": orig_thread_id})["structuredContent"]
+    assert len(initial_detail["turns"]) == 2
+    fc_items = [it["file_change"] for it in initial_detail["turns"][0]["timeline"] if it["kind"] == "file_change"]
+    assert len(fc_items) == 1
+    assert fc_items[0]["additions"] == 3
+    assert fc_items[0]["deletions"] == 1
+
+    # 模拟第 3 轮对话执行：stdout 输出多条 agent_message 与不含 diff 的 file_change，同时底层 rollout 落盘带 diff 的第 3 轮
+    child_events = [
+        {"type": "thread.started", "thread_id": orig_thread_id},
+        {"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "先检查 SQLite 写锁与原文保留路径。"}},
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "c1",
+                "type": "command_execution",
+                "command": "pytest -q",
+                "exit_code": 0,
+                "duration_ms": 320,
+                "aggregated_output": "3 passed",
+            },
+        },
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "f1",
+                "type": "file_change",
+                "changes": [{"path": str(target_file), "kind": "update"}],
+            },
+        },
+        {"type": "item.completed", "item": {"id": "m2", "type": "agent_message", "text": "第 3 轮窄范围修复验证通过。"}},
+    ]
+    rollout_turn3 = [
+        {
+            "timestamp": "2026-11-30T02:10:00Z",
+            "type": "turn_context",
+            "payload": {"turn_id": "t3", "model": "gpt-6.2-sol", "effort": "high", "cwd": str(ws)},
+        },
+        {
+            "timestamp": "2026-11-30T02:10:01Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "t3",
+                "item": {"type": "UserMessage", "content": [{"type": "text", "text": "继续验证窄范围修复并核对重复写入"}]},
+            },
+        },
+        {
+            "type": "event_msg",
+            "timestamp": "2026-11-30T02:10:03Z",
+            "payload": {
+                "type": "item_completed",
+                "turn_id": "t3",
+                "item": {
+                    "type": "FileChange",
+                    "changes": {
+                        str(target_file): {
+                            "type": "update",
+                            "unified_diff": "@@ -1,2 +1,3 @@\n-old\n+fixed_1\n+fixed_2\n",
+                        }
+                    },
+                },
+            },
+        },
+        {
+            "timestamp": "2026-11-30T02:10:04Z",
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "turn_id": "t3", "duration_ms": 2500},
+        },
+    ]
+
+    helper_script = tmp_path / "fake_codex_chat.py"
+    helper_script.write_text(
+        "import json, pathlib, sys\n"
+        "_ = sys.stdin.read()\n"
+        f"rollout = pathlib.Path({str(rollout)!r})\n"
+        f"extra = {json.dumps(rollout_turn3, ensure_ascii=False)!r}\n"
+        "with rollout.open('a', encoding='utf-8') as fh:\n"
+        "    for item in json.loads(extra):\n"
+        "        fh.write(json.dumps(item, ensure_ascii=False) + '\\n')\n"
+        f"for evt in json.loads({json.dumps(child_events, ensure_ascii=False)!r}):\n"
+        "    print(json.dumps(evt, ensure_ascii=False), flush=True)\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("codex_harness.service.dispatch_service.resolve_codex_executable", lambda: sys.executable)
+    monkeypatch.setattr(
+        DispatchService,
+        "_build_codex_command",
+        lambda *a, **kw: [sys.executable, "-u", str(helper_script)],
+    )
+
+    launched = server.call_tool(
+        "app_create_dispatch",
+        {
+            "dispatch_mode": "chat",
+            "user_message": "继续验证窄范围修复并核对重复写入",
+            "workspace": str(ws),
+            "resume_codex_thread_id": orig_thread_id,
+            "sandbox_override": "workspace-write",
+        },
+    )
+    assert launched["isError"] is False
+    sc = launched["structuredContent"]
+    assert sc["status"] == DispatchStatus.RUNNING.value
+
+    repo = DispatchRepository(data_dir)
+    finished = _wait_for_dispatch(repo, sc["run_id"], lambda rec: rec.completed_at is not None)
+    assert finished.status == DispatchStatus.COMPLETED
+    assert finished.dispatch_mode == "chat"
+    assert finished.user_message == "继续验证窄范围修复并核对重复写入"
+    assert finished.origin_thread_id == orig_thread_id
+    assert finished.prior_turn_count == 2
+    assert finished.title == "验证知研后台 Redis + Celery"
+
+    # 拉取合并后的完整对话详情：前 2 轮历史对话完整保留，第 3 轮包含中间叙述、最终答复及回填的 +2 -1 Diff
+    detail_res = server.call_tool("app_get_session_detail", {"session_id": sc["session_id"]})
+    assert detail_res["isError"] is False
+    detail = detail_res["structuredContent"]
+    assert detail["summary"]["turn_count"] == 3
+    assert len(detail["turns"]) == 3
+    assert [t["turn_index"] for t in detail["turns"]] == [1, 2, 3]
+    assert detail["turns"][0]["final_answer"] == "第一轮核对完成。"
+    assert detail["turns"][1]["final_answer"] == "第二轮故障检查完成。"
+
+    turn3 = detail["turns"][2]
+    assert turn3["dispatch_mode"] == "chat"
+    assert turn3["user_message"] == "继续验证窄范围修复并核对重复写入"
+    assert turn3["final_answer"] == "第 3 轮窄范围修复验证通过。"
+    assert any(it["kind"] == "narration" and "SQLite 写锁" in (it["text"] or "") for it in turn3["timeline"])
+    assert any(it["kind"] == "final_answer" and "第 3 轮窄范围修复验证通过" in (it["text"] or "") for it in turn3["timeline"])
+    assert turn3["changed_files"] == ["pilot/celery_import/scenarios.py"]
+    turn3_fc = [it["file_change"] for it in turn3["timeline"] if it["kind"] == "file_change"]
+    assert len(turn3_fc) == 1
+    assert turn3_fc[0]["additions"] == 2
+    assert turn3_fc[0]["deletions"] == 1
+    assert "+fixed_1" in turn3_fc[0]["diff_preview"]
+
+
+def test_chat_mode_respects_packet_scope_and_explicit_overrides(tmp_path: Path) -> None:
+    """对话模式编译自然语言提示，同时在续接任务包会话时严格保持任务包边界。"""
+    packet_dir = tmp_path / "docs" / "agent-workflow" / "task-packets" / "chat-plan"
+    packet_dir.mkdir(parents=True)
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "core.py").write_text("pass\n", encoding="utf-8")
+    packet = packet_dir / "01-core.md"
+    packet.write_text(
+        "---\nid: chat-01\nstatus: ready\n---\n# Core task\n\n"
+        "## Explicit change boundary\n### Allowed files\n- Modify: `app/core.py`\n",
+        encoding="utf-8",
+    )
+
+    data_dir = tmp_path / "data"
+    server = build_default_server(tmp_path, data_dir, session_roots=[])
+
+    # 1. 普通自然语言对话 dry_run 不附带显式表单模板头，且尊重显式沙箱覆盖
+    dry_chat = server.call_tool(
+        "app_create_dispatch",
+        {
+            "dispatch_mode": "chat",
+            "user_message": "请帮我核对 Redis 队列配置并补充说明",
+            "sandbox_override": "workspace-write",
+            "dry_run": True,
+        },
+    )
+    assert dry_chat["isError"] is False
+    dry_sc = dry_chat["structuredContent"]
+    assert dry_sc["compiled_prompt"].startswith("请帮我核对 Redis 队列配置并补充说明")
+    assert "## Harness Gates" not in dry_sc["compiled_prompt"]
+    assert dry_sc["routing"]["sandbox"] == SandboxMode.WORKSPACE_WRITE
+
+    # 2. 只读审查对话自动路由到 Astra High read-only
+    dry_review = server.call_tool(
+        "app_create_dispatch",
+        {
+            "dispatch_mode": "chat",
+            "user_message": "只读审查并发租约过期后的拒写竞态",
+            "dry_run": True,
+        },
+    )
+    assert dry_review["isError"] is False
+    assert dry_review["structuredContent"]["routing"]["model"] == "gpt-6.2-astra"
+    assert dry_review["structuredContent"]["routing"]["sandbox"] == SandboxMode.READ_ONLY
+
+    # 3. 绑定任务包的会话即使在对话模式续轮也强制维持其白名单边界
+    repo = DispatchRepository(data_dir)
+    prev = DispatchRoundRecord(
+        run_id="run-pkt-1",
+        session_id="harness-pkt-1",
+        round_number=1,
+        title="Core task",
+        workspace=str(tmp_path),
+        project_name=tmp_path.name,
+        packet_id="chat-01",
+        packet_path=packet.relative_to(tmp_path).as_posix(),
+        allowed_files=["app/core.py"],
+        routing=RoutingService().resolve(RoutingRequest()),
+        compiled_prompt="initial",
+        started_at="2026-11-30T01:00:00Z",
+        status=DispatchStatus.COMPLETED,
+    )
+    repo.save(prev)
+
+    followup = server.call_tool(
+        "app_create_dispatch",
+        {
+            "dispatch_mode": "chat",
+            "user_message": "继续优化 core.py 异常处理",
+            "resume_run_id": "run-pkt-1",
+            "dry_run": True,
+        },
+    )
+    assert followup["isError"] is False
+    assert "app/core.py" in followup["structuredContent"]["compiled_prompt"]
+
