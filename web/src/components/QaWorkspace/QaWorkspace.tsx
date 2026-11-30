@@ -1,6 +1,7 @@
 import { ArrowDown, ArrowUp, Check, CheckCircle2, Copy, Plus } from "lucide-react";
 import { type PropsWithChildren, useEffect, useRef, useState } from "react";
 import { Button } from "../Button/Button";
+import type { DocumentPreviewTarget } from "../DocumentPreview/DocumentPreview";
 import { MarkdownPreview } from "../MarkdownPreview/MarkdownPreview";
 import { ConstellationMark, OverlayDialog, useToast } from "../ui";
 import { qaStages, type QaLiveAnswer } from "../../features/qa/stream";
@@ -109,8 +110,8 @@ function noteDraftHref(kind: "qa_answer" | "qa_citation", messageId: string, cit
   return `/notes?${params.toString()}`;
 }
 
-const SUMMARY_RETRYABLE_CODES = new Set([
-  "QA_ENGINE_UNAVAILABLE", "QA_RAG_CONNECTION", "QA_RAG_TRANSIENT",
+const RETRYABLE_ERROR_CODES = new Set([
+  "QA_ENGINE_BUSY", "QA_ENGINE_UNAVAILABLE", "QA_RAG_CONNECTION", "QA_RAG_TRANSIENT",
   "RAG_CONNECTION_FAILED", "RAG_EMBEDDING_FAILED", "RAG_OPERATION_FAILED",
   "RAG_COLLECTION_FAILED",
 ]);
@@ -124,24 +125,27 @@ function MessageFailure({ message, busy, alreadyRetried, onRetry }: {
 }) {
   const code = message.safe_error_code ?? "QA_OPERATION_FAILED";
   const isSummary = message.mode === "summary";
-  if (isSummary && code === SUMMARY_CAPACITY_CODE) {
+  if (code === SUMMARY_CAPACITY_CODE) {
     return <div className="qa-message__failure" role="alert">
       <span>所选文档超出摘要容量限制。请用更少或更短的文档新建对话，再生成摘要。</span>
     </div>;
   }
-  const incomplete = isSummary && code === "QA_SUMMARY_INCOMPLETE";
-  const canRetry = !isSummary || (!alreadyRetried && (
-    SUMMARY_RETRYABLE_CODES.has(code) || (incomplete && !message.retry_of_message_id)
-  ));
+  const incomplete = code === "QA_SUMMARY_INCOMPLETE";
+  const canRetry = !alreadyRetried && (
+    RETRYABLE_ERROR_CODES.has(code) || (isSummary && incomplete && !message.retry_of_message_id)
+  );
+  const recovery = alreadyRetried
+    ? (isSummary ? "已发起重试，请查看后续摘要。" : "已发起重试，请查看后续回答。")
+    : incomplete
+      ? "可选择更少的文档，再生成摘要。"
+      : isSummary ? "可使用页面上方的「生成摘要」重新发起。" : null;
   return <div className="qa-message__failure" role="alert">
     <span>{incomplete ? "模型没有生成完整摘要。" : code}</span>
     {canRetry
       ? <Button hierarchy="secondary" disabled={busy} onClick={() => onRetry(message)}>
         {isSummary ? "重试摘要" : "重试回答"}
       </Button>
-      : <span>{alreadyRetried
-        ? "已发起重试，请查看后续摘要。"
-        : incomplete ? "可选择更少的文档，再生成摘要。" : "可使用页面上方的「生成摘要」重新发起。"}</span>}
+      : recovery && <span>{recovery}</span>}
   </div>;
 }
 
@@ -386,6 +390,9 @@ export function MessageList({
                   ariaLabel="回答处理阶段"
                 />
               ) : null}
+              {message.finish_reason === "length" ? (
+                <p role="status">回答已达到模型输出上限，内容可能不完整。</p>
+              ) : null}
               {message.status === "failed" ? (
                 <MessageFailure message={message} busy={busy} alreadyRetried={retriedIds.has(message.message_id)} onRetry={onRetry} />
               ) : null}
@@ -525,11 +532,15 @@ export function SourcePanel({
   activeCitationId,
   messageId,
   notesEnabled = false,
+  fileSuffixes,
+  onPreview,
 }: {
   sources: QaSource[];
   activeCitationId?: string;
   messageId?: string;
   notesEnabled?: boolean;
+  fileSuffixes?: ReadonlyMap<string, string>;
+  onPreview?: (target: DocumentPreviewTarget, trigger: HTMLButtonElement) => void;
 }) {
   const toast = useToast();
   const listRef = useRef<HTMLOListElement>(null);
@@ -581,6 +592,7 @@ export function SourcePanel({
         <ol ref={listRef}>
           {sources.map((source, index) => {
             const isCopied = copiedId === source.citation_id;
+            const fileSuffix = fileSuffixes?.get(source.document_id);
             const itemClasses = [
               activeCitationId === source.citation_id ? "is-active" : "",
               pulsingId === source.citation_id ? "is-pulsing" : "",
@@ -622,6 +634,21 @@ export function SourcePanel({
                       )}
                       <span>复制引用 {index + 1}</span>
                     </button>
+                    {onPreview && source.chunk_id ? (
+                      <button
+                        type="button"
+                        className="qa-source-copy"
+                        onClick={(event) => onPreview({
+                          documentId: source.document_id,
+                          documentName: source.document_name,
+                          fileSuffix,
+                          chunkId: source.chunk_id,
+                          pageNumber: source.page_number,
+                        }, event.currentTarget)}
+                      >
+                        查看上下文
+                      </button>
+                    ) : null}
                     {notesEnabled && messageId ? (
                       <a
                         className="qa-source-note-link"

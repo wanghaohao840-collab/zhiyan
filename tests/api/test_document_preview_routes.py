@@ -168,19 +168,44 @@ def test_legacy_document_id_can_preview_and_honors_the_fence(preview_host):
     assert client.get(content_url).status_code == 404
 
 
-def test_legacy_document_id_can_also_be_deleted_symmetrically(preview_host):
-    client, _, _, _, library = preview_host
-    legacy_id = "7a19b4a672d1b2c3"
+@pytest.mark.parametrize("legacy_id", ["7a19b4a672d1b2c3", "legacy-paper_2025"])
+def test_legacy_document_id_can_also_be_deleted_symmetrically(preview_host, legacy_id):
+    client, backend, path, _, library = preview_host
     history = library.session_registry.get_session("owner").runtime.history
     record = history.load()["documents"][0]
     history.load = lambda: {"documents": [{**record, "document_id": legacy_id}]}
+    backend.return_value = (None, chunk("current", "旧摘录", document_id=legacy_id), None)
+    document_url = f"/api/v1/documents/{legacy_id}"
+    preview_url = f"{document_url}/chunks/current"
+    content_url = f"{document_url}/content"
+
+    client.cookies.set("zhiyan_session", "other")
+    assert client.delete(document_url, headers={"X-CSRF-Token": "other-csrf"}).status_code == 404
+
+    client.cookies.set("zhiyan_session", "owner")
+    assert client.get(preview_url).status_code == 200
+    assert client.get(content_url).status_code == 200
+    deleted = client.delete(document_url, headers={"X-CSRF-Token": "owner-csrf"})
+    assert deleted.status_code == 202
+    assert deleted.json()["target_id"] == legacy_id
+    assert path.is_file()
+    assert client.get(preview_url).status_code == 404
+    assert client.get(content_url).status_code == 404
+
+
+def test_original_preview_head_checks_access_without_sending_the_file(preview_host):
+    client, _, path, _, _ = preview_host
+    assert client.head(CONTENT).status_code == 401
+    client.cookies.set("zhiyan_session", "other")
+    assert client.head(CONTENT).status_code == 404
     client.cookies.set("zhiyan_session", "owner")
 
-    deleted = client.delete(
-        f"/api/v1/documents/{legacy_id}",
-        headers={"X-CSRF-Token": "owner-csrf"},
-    )
-    assert deleted.status_code == 202
+    head = client.head(CONTENT, headers={"Range": "bytes=0-0"})
+    assert head.status_code == 200
+    assert head.content == b""
+    assert head.headers["content-type"] == "application/pdf"
+    assert head.headers["content-length"] == str(path.stat().st_size)
+    assert head.headers["cache-control"] == "private, no-store"
 
 
 def test_text_markdown_content_declares_utf8_and_docx_returns_415_only_for_owner(preview_host):

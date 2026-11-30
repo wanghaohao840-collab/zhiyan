@@ -243,12 +243,36 @@
 }
 
 .document-row__body strong,
+.document-row__preview,
 .import-task-row__body strong {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 0.9375rem;
   font-weight: 500;
+}
+
+.document-row__preview {
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+  font-family: inherit;
+  text-align: start;
+}
+
+.document-row__preview:hover:not(:disabled),
+.document-row__preview:focus-visible {
+  color: var(--color-brand-700);
+  text-decoration: underline;
+  text-underline-offset: 0.14em;
+}
+
+.document-row__preview:disabled {
+  cursor: default;
 }
 
 .document-row__body span,
@@ -633,6 +657,7 @@
   }
 
   .document-row__body strong,
+  .document-row__preview,
   .document-row__body > span {
     white-space: normal;
     overflow-wrap: anywhere;

@@ -33,15 +33,18 @@ function Get-DrillComposeArguments {
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][string]$ProjectName,
         [Parameter(Mandatory)][string]$DrillEnvFile,
-        [Parameter(Mandatory)][string[]]$Command
+        [Parameter(Mandatory)][string[]]$Command,
+        [switch]$IncludeGraph
     )
-    return @(
+    $arguments = @(
         'compose',
         '--project-name', $ProjectName,
         '--project-directory', $Config.RepositoryRoot,
         '--file', $Config.ComposeFile,
         '--env-file', $DrillEnvFile
-    ) + $Command
+    )
+    if ($IncludeGraph) { $arguments += @('--profile', 'graph') }
+    return $arguments + $Command
 }
 
 function Assert-RegularNonReparseFile {
@@ -91,10 +94,14 @@ function Write-PrivateDrillEnv {
         [Parameter(Mandatory)][string]$Destination,
         [Parameter(Mandatory)][string]$DataRoot,
         [Parameter(Mandatory)][int]$Port,
-        [Parameter(Mandatory)][string]$QdrantVolumeName
+        [Parameter(Mandatory)][string]$QdrantVolumeName,
+        [switch]$IncludeGraph
     )
     Assert-SafeDockerResourceName -Name $QdrantVolumeName | Out-Null
-    $overrideNames = @('APP_BIND_ADDRESS', 'APP_PORT', 'DEPLOY_DATA_ROOT', 'DEPLOY_ENV_FILE', 'QDRANT_VOLUME_NAME')
+    $overrideNames = @(
+        'APP_BIND_ADDRESS', 'APP_PORT', 'COMPOSE_PROFILES', 'DEPLOY_DATA_ROOT', 'DEPLOY_ENV_FILE',
+        'QDRANT_VOLUME_NAME', 'QDRANT_URL', 'NEO4J_URI', 'ZHIYAN_GRAPH_ENABLED'
+    )
     $preserved = @()
     foreach ($line in [IO.File]::ReadAllLines($Source)) {
         $match = [regex]::Match($line, '^\s*([^#=\s]+)\s*=')
@@ -108,7 +115,10 @@ function Write-PrivateDrillEnv {
         "APP_PORT=$Port",
         "DEPLOY_DATA_ROOT=$(ConvertTo-ComposePath $DataRoot)",
         "DEPLOY_ENV_FILE=$(ConvertTo-ComposePath $Destination)",
-        "QDRANT_VOLUME_NAME=$QdrantVolumeName"
+        "QDRANT_VOLUME_NAME=$QdrantVolumeName",
+        'QDRANT_URL=http://qdrant:6333',
+        'NEO4J_URI=bolt://neo4j:7687',
+        "ZHIYAN_GRAPH_ENABLED=$([int][bool]$IncludeGraph)"
     )
     [IO.File]::WriteAllLines(
         $Destination,
@@ -132,7 +142,8 @@ function Test-DrillHealth {
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][string]$ProjectName,
-        [Parameter(Mandatory)][string]$DrillEnvFile
+        [Parameter(Mandatory)][string]$DrillEnvFile,
+        [switch]$IncludeGraph
     )
     if ($null -ne $HealthProbe) {
         $result = & $HealthProbe $Config $ProjectName
@@ -140,10 +151,11 @@ function Test-DrillHealth {
         return $null -ne $result -and [bool]$result.Healthy
     }
 
+    $requiredServices = @('app', 'qdrant')
+    if ($IncludeGraph) { $requiredServices += 'neo4j' }
+    $command = @('ps', '--format', '{{.Service}}|{{.State}}|{{.Health}}') + $requiredServices
     $lines = Invoke-DrillExternal -FilePath 'docker' -ArgumentList (
-        Get-DrillComposeArguments -Config $Config -ProjectName $ProjectName -DrillEnvFile $DrillEnvFile -Command @(
-            'ps', '--format', '{{.Service}}|{{.State}}|{{.Health}}', 'app', 'qdrant'
-        )
+        Get-DrillComposeArguments -Config $Config -ProjectName $ProjectName -DrillEnvFile $DrillEnvFile -IncludeGraph:$IncludeGraph -Command $command
     )
     $healthy = @{}
     foreach ($line in $lines) {
@@ -152,7 +164,10 @@ function Test-DrillHealth {
             $healthy[$parts[0]] = $true
         }
     }
-    return $healthy.ContainsKey('app') -and $healthy.ContainsKey('qdrant')
+    foreach ($service in $requiredServices) {
+        if (-not $healthy.ContainsKey($service)) { return $false }
+    }
+    return $true
 }
 
 function Protect-DrillText {
@@ -235,6 +250,8 @@ $drillDataRoot = $null
 $temporaryEnv = $null
 $projectName = $null
 $port = $null
+$archiveHasGraphData = $false
+$savedComposeEnvironment = @{}
 $composeAttempted = $false
 $drillVolumeCreated = $false
 $drillVolumeName = $null
@@ -342,7 +359,7 @@ try {
     }
 
     $stage = 'environment-setup'
-    Write-PrivateDrillEnv -Source $config.EnvFile -Destination $temporaryEnv -DataRoot $drillDataRoot -Port $port -QdrantVolumeName $drillVolumeName
+    Write-PrivateDrillEnv -Source $config.EnvFile -Destination $temporaryEnv -DataRoot $drillDataRoot -Port $port -QdrantVolumeName $drillVolumeName -IncludeGraph:$archiveHasGraphData
     if (-not [string]::IsNullOrWhiteSpace($qdrantArchivePath) -or $null -eq $ExternalInvoker) {
         $helperImage = Get-QdrantHelperImage -Config $config -ExternalInvoker $ExternalInvoker
         if (-not (New-QdrantVolume -Name $drillVolumeName -ExternalInvoker $ExternalInvoker)) {
@@ -356,17 +373,26 @@ try {
         }
     }
     $stage = 'compose-start'
+    # Compose gives inherited variables precedence over --env-file.
+    foreach ($name in @(
+        'APP_BIND_ADDRESS', 'APP_PORT', 'COMPOSE_FILE', 'COMPOSE_PROFILES', 'DEPLOY_DATA_ROOT', 'DEPLOY_ENV_FILE',
+        'QDRANT_VOLUME_NAME', 'QDRANT_URL', 'NEO4J_URI', 'NEO4J_PASSWORD', 'ZHIYAN_GRAPH_ENABLED'
+    )) {
+        $savedComposeEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+        [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+    }
+    $env:COMPOSE_FILE = $config.ComposeFile
     $composeAttempted = $true
     $startCommand = @('up', '-d')
     if ([IO.Path]::GetFileName($config.ComposeFile) -eq 'compose.release.yaml') {
         $startCommand += @('--no-build', '--pull', 'never')
     }
     Invoke-DrillExternal -FilePath 'docker' -ArgumentList (
-        Get-DrillComposeArguments -Config $config -ProjectName $projectName -DrillEnvFile $temporaryEnv -Command $startCommand
+        Get-DrillComposeArguments -Config $config -ProjectName $projectName -DrillEnvFile $temporaryEnv -IncludeGraph:$archiveHasGraphData -Command $startCommand
     ) | Out-Null
     $stage = 'health-check'
     $healthy = Wait-Until -TimeoutSeconds $HealthTimeoutSeconds -IntervalSeconds 2 -Condition {
-        Test-DrillHealth -Config $config -ProjectName $projectName -DrillEnvFile $temporaryEnv
+        Test-DrillHealth -Config $config -ProjectName $projectName -DrillEnvFile $temporaryEnv -IncludeGraph:$archiveHasGraphData
     }
     if (-not $healthy) {
         throw 'Restore drill services did not become healthy'
@@ -384,8 +410,10 @@ try {
 } finally {
     if ($composeAttempted -and $null -ne $config -and $null -ne $projectName -and $null -ne $temporaryEnv) {
         try {
+            $downCommand = @('down')
+            if ($archiveHasGraphData) { $downCommand += '--volumes' } # Neo4j creates an anonymous logs volume.
             Invoke-DrillExternal -FilePath 'docker' -ArgumentList (
-                Get-DrillComposeArguments -Config $config -ProjectName $projectName -DrillEnvFile $temporaryEnv -Command @('down')
+                Get-DrillComposeArguments -Config $config -ProjectName $projectName -DrillEnvFile $temporaryEnv -IncludeGraph:$archiveHasGraphData -Command $downCommand
             ) | Out-Null
         } catch {
             $cleanupError = "compose down failed: $($_.Exception.Message)"
@@ -397,6 +425,9 @@ try {
                 $failureMessage = "$failureMessage; $cleanupError"
             }
         }
+    }
+    foreach ($name in $savedComposeEnvironment.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $savedComposeEnvironment[$name], 'Process')
     }
     if ($null -ne $temporaryEnv -and (Test-Path -LiteralPath $temporaryEnv -PathType Leaf)) {
         try {

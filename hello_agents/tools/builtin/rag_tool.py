@@ -2256,7 +2256,10 @@ class RAGTool(Tool):
 
     def _stream_answer(self, prompt: str, token_callback) -> str:
         pieces = []
-        for delta in self.llm.stream_invoke(prompt, strict=True):
+        def record_finish(reason: str) -> None:
+            self._last_action_data["finish_reason"] = reason
+
+        for delta in self.llm.stream_invoke(prompt, strict=True, on_finish=record_finish):
             if not pieces:
                 token_callback("🤖 RAG回答:\n")
             pieces.append(delta)

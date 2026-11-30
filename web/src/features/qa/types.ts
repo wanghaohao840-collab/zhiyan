@@ -34,6 +34,7 @@ export type QaMessage = {
   turn_id: string;
   role: "user" | "assistant";
   status: QaMessageStatus;
+  finish_reason?: "stop" | "length" | null;
   mode: QaMode | "summary" | null;
   content: string;
   source_state: "available" | "none" | "legacy_unavailable";

@@ -88,11 +88,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy\windows\Restore-D
 新格式备份由宿主机数据归档、Qdrant 卷归档、各自的 SHA-256 和元数据组成。
 Neo4j 的宿主机绑定目录 `neo4j/data` 与 SQLite 一起归档。备份脚本发现
 图谱数据后，确认 App、Qdrant 和 Neo4j 全部停止，才归档宿主机目录及 Qdrant 卷。
+
+在 Docker Desktop 上将 Neo4j 的 `/data` 绑定到 Windows 文件系统时，在部署
+环境文件中设置 `NEO4J_TX_LOG_PREALLOCATE=false`。这可以避免 Neo4j 初始化时
+长时间卡在事务日志文件预分配。
 恢复图谱归档时会校验元数据中的两个归档及校验和，当前图谱部署拒绝使用
 缺少 Neo4j 数据的归档。
+冷备份和恢复会在停机前核对运行容器的数据目录与 Qdrant 卷。Compose 项目名、
+数据目录或卷名与环境文件冲突时，脚本会停止执行并报告冲突项。
 
 恢复演练使用独立 Compose project、独立端口、独立宿主机目录和名称以
-`zhiyan-drill-` 开头的临时卷；成功后只删除经过名称验证的临时资源。
+`zhiyan-drill-` 开头的临时卷。演练应用始终使用演练项目内的存储地址。
+归档包含 Neo4j 时，演练同时启动并检查该服务。成功后清理临时资源。
 
 ## 安全更新
 

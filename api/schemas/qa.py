@@ -91,6 +91,7 @@ class QaMessageResponse(BaseModel):
     updated_at: str
     completed_at: str | None
     sources: list[QaCitationResponse]
+    finish_reason: Literal["stop", "length"] | None = None
 
 
 class QaMessagePageResponse(BaseModel):
@@ -192,6 +193,7 @@ def message_response(message: QaMessage) -> QaMessageResponse:
         status=message.status,
         mode=message.mode,
         content=message.content,
+        finish_reason=message.finish_reason,
         source_state=message.source_state,
         retry_of_message_id=message.retry_of_message_id,
         safe_error_code=message.safe_error_code,

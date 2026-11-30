@@ -156,8 +156,9 @@ def test_graph_cleanup_survives_publish_error_and_the_feature_being_disabled(tmp
         loaded.append(True)
         return store
 
-    def publish(document_id, build_id, payload, *, rag_namespace):
+    def publish(document_id, build_id, payload, *, rag_namespace, respect_deletion):
         assert rag_namespace == namespace
+        assert respect_deletion is True
         with connect(db) as connection:
             assert connection.execute(
                 "select 1 from graph_document_cleanup where user_id = ? and document_id = ?",
@@ -180,7 +181,7 @@ def test_graph_cleanup_survives_publish_error_and_the_feature_being_disabled(tmp
     restarted.delete_document(user.id, DOC)
     restarted.delete_document(user.id, DOC)
     assert loaded == [True, True]
-    assert deletions == [(DOC, {"rag_namespace": namespace})]
+    assert deletions == [(DOC, {"rag_namespace": namespace, "prevent_rebuild": True})]
 
 
 def test_graph_service_reuses_pooled_driver_caches_capabilities_and_recovers(monkeypatch):
@@ -232,6 +233,26 @@ def test_graph_service_reuses_pooled_driver_caches_capabilities_and_recovers(mon
     no_cache.close()
 
 
+def test_graph_recovery_closes_interrupted_last_attempt(tmp_path, monkeypatch):
+    from app.graph_service import GraphProjectionWorker
+
+    db = tmp_path / "recovery.db"
+    initialize_database(db)
+    user = AuthService(db).register("graph_recovery", "correct horse battery")
+    monkeypatch.setenv("ZHIYAN_GRAPH_ENABLED", "1")
+    service = GraphService(db)
+    worker = GraphProjectionWorker(db, None, service)
+    service.enqueue_after_import(SimpleNamespace(user_id=user.id, document_id=DOC, original_name="x.md"))
+    with connect(db) as conn:
+        conn.execute("update graph_build_jobs set status='running', attempt_count=3")
+    assert worker.recover_interrupted() == 1
+    assert worker.recover_interrupted() == 0
+    with connect(db) as conn:
+        row = conn.execute("select status, last_error from graph_build_jobs").fetchone()
+    assert tuple(row) == ("failed", "worker_interrupted")
+    assert worker._claim_next() is None
+
+
 def test_async_graph_projection_worker_decouples_import_and_respects_deletion_fence(
     tmp_path, monkeypatch
 ):
@@ -248,7 +269,7 @@ def test_async_graph_projection_worker_decouples_import_and_respects_deletion_fe
     fenced_doc = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 
     class FakeStore:
-        def replace_document_graph(self, document_id, build_id, payload, *, rag_namespace):
+        def replace_document_graph(self, document_id, build_id, payload, *, rag_namespace, respect_deletion):
             published.append((document_id, rag_namespace))
 
         def close(self):
@@ -300,3 +321,100 @@ def test_async_graph_projection_worker_decouples_import_and_respects_deletion_fe
         ).fetchall()
         assert [(row["document_id"], row["status"]) for row in rows] == [(DOC, "succeeded")]
     service.close()
+
+
+@pytest.mark.parametrize("delete_before_build", [True, False], ids=["completed", "before_publish"])
+def test_graph_projection_cannot_publish_a_deleted_document(tmp_path, monkeypatch, delete_before_build):
+    from threading import RLock
+
+    from app.graph_service import GraphProjectionWorker
+    from app.qa_deletion import QaDeletionRepository, QaDeletionWorker
+    from hello_agents.memory.graph.extractor import GraphExtractor
+
+    db = tmp_path / "delete_graph_race.db"
+    initialize_database(db)
+    user = AuthService(db).register("deleting_owner", "correct horse battery")
+    namespace = f"pdf_{user.id}"
+    task = SimpleNamespace(user_id=user.id, document_id=DOC, original_name="example.md")
+    runtime = SimpleNamespace(
+        lock=RLock(),
+        history=SimpleNamespace(load=lambda: {"documents": [{"document_id": DOC}]}),
+        rag_tool=SimpleNamespace(
+            rag_namespace=namespace,
+            _get_pipeline=lambda scope: SimpleNamespace(get_document_chunks=lambda doc_id: []),
+        ),
+        memory_tool=SimpleNamespace(memory_manager=None),
+    )
+    runtime_registry = SimpleNamespace(
+        acquire_background=lambda uid: runtime,
+        release_background=lambda uid: None,
+    )
+    deletion_repo = QaDeletionRepository(db)
+    deleted = set()
+    published = set()
+    extracts = []
+    completed = []
+
+    def extract(*args, **kwargs):
+        extracts.append(True)
+        return SimpleNamespace(to_store_payload=dict)
+
+    monkeypatch.setattr(GraphExtractor, "extract", extract)
+    monkeypatch.setenv("ZHIYAN_GRAPH_ENABLED", "1")
+
+    class DeleteStore:
+        def delete_document(self, document_id, *, rag_namespace, prevent_rebuild=False):
+            key = (rag_namespace, document_id)
+            if prevent_rebuild:
+                deleted.add(key)
+            published.discard(key)
+
+        def close(self):
+            pass
+
+    cleanup_graph = GraphService(db, store_factory=lambda **kwargs: DeleteStore())
+    deletion_worker = QaDeletionWorker(
+        deletion_repo,
+        runtime_registry,
+        SimpleNamespace(perform_document_delete=lambda *args, **kwargs: None),
+        SimpleNamespace(clear_document_selection=lambda *args: None),
+        graph_service=cleanup_graph,
+    )
+
+    def complete_delete():
+        deletion = deletion_repo.create_document_deletion(user.id, DOC)
+        assert deletion_worker.run_once("delete-worker")
+        completed.append(deletion_repo.get_deletion(user.id, deletion.id).status)
+
+    class BuildStore:
+        def replace_document_graph(
+            self, document_id, build_id, payload, *, rag_namespace, respect_deletion=False,
+        ):
+            if not delete_before_build:
+                # A separate worker deletes after the builder's last SQLite
+                # check, before the graph transaction can commit.
+                complete_delete()
+            key = (rag_namespace, document_id)
+            if not respect_deletion or key not in deleted:
+                published.add(key)
+
+        def close(self):
+            pass
+
+    build_graph = GraphService(db, store_factory=lambda **kwargs: BuildStore())
+    if delete_before_build:
+        complete_delete()
+        assert build_graph.enqueue_after_import(task) is False
+        build_graph.build_after_import(task, runtime)
+    else:
+        assert build_graph.enqueue_after_import(task)
+        projection_worker = GraphProjectionWorker(db, runtime_registry, build_graph)
+        assert projection_worker.run_once()
+        assert not projection_worker.run_once()
+
+    assert extracts == ([] if delete_before_build else [True])
+    assert completed == ["completed"]
+    assert published == set()
+    with connect(db) as conn:
+        assert conn.execute("select * from graph_document_cleanup").fetchall() == []
+        assert conn.execute("select * from graph_build_jobs").fetchall() == []

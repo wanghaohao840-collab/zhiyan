@@ -275,7 +275,7 @@ class PDFLearningAssistantMultiDocumentTests(unittest.TestCase):
     def test_constructor_uses_runtime_dir_for_writable_state(self):
         tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)
-        runtime_dir = Path(tmpdir.name)
+        runtime_dir = Path(tmpdir.name).resolve()
 
         assistant = PDFLearningAssistant(user_id="runtime-user", runtime_dir=runtime_dir)
         self.addCleanup(assistant.close)

@@ -8,6 +8,13 @@ const source: QaSource = { citation_id: "citation-1", document_id: "doc-1", docu
 const failed: QaMessage = { message_id: "message-1", conversation_id: "conversation-1", turn_id: "turn-1", role: "assistant", status: "failed", mode: "auto", content: "", source_state: "none", retry_of_message_id: null, safe_error_code: "QA_ENGINE_UNAVAILABLE", trace_id: null, created_at: "now", updated_at: "now", completed_at: null, sources: [] };
 
 describe("QA workspace components", () => {
+  it("displays a length limit on the saved answer", () => {
+    const partial = { ...failed, status: "completed" as const, content: "已经生成的内容", finish_reason: "length" as const };
+    render(<MessageList messages={[partial]} onSources={vi.fn()} onRetry={vi.fn()} />);
+    expect(screen.getByText("已经生成的内容")).toBeVisible();
+    expect(screen.getByText("回答已达到模型输出上限，内容可能不完整。")).toBeVisible();
+  });
+
   it("exposes explicit disabled loading controls only when another page exists", async () => {
     const loadConversations = vi.fn();
     const loadMessages = vi.fn();
@@ -74,12 +81,51 @@ describe("QA workspace components", () => {
     expect(screen.getByRole("button", { name: "重试回答" })).toBeDisabled();
   });
 
-  it("explains how to recover from a summary capacity failure", () => {
-    const capacity: QaMessage = { ...failed, mode: "summary", safe_error_code: "QA_SUMMARY_CONTEXT_CAPACITY" };
+  it.each(["summary", "auto"] as const)("explains a summary capacity failure in %s mode", (mode) => {
+    const capacity: QaMessage = { ...failed, mode, safe_error_code: "QA_SUMMARY_CONTEXT_CAPACITY" };
     render(<MessageList messages={[capacity]} onSources={vi.fn()} onRetry={vi.fn()} />);
     expect(screen.getByRole("alert")).toHaveTextContent("请用更少或更短的文档新建对话，再生成摘要。");
-    expect(screen.queryByRole("button", { name: "重试摘要" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /重试(摘要|回答)/ })).not.toBeInTheDocument();
     expect(screen.queryByText("QA_SUMMARY_CONTEXT_CAPACITY")).not.toBeInTheDocument();
+  });
+
+  it.each(["auto", "joint", "compare", null] as const)(
+    "does not offer a retry for an incomplete summary in %s mode",
+    (mode) => {
+      const incomplete = { ...failed, mode, safe_error_code: "QA_SUMMARY_INCOMPLETE" };
+      render(<MessageList messages={[incomplete]} onSources={vi.fn()} onRetry={vi.fn()} />);
+      expect(screen.getByRole("alert")).toHaveTextContent("模型没有生成完整摘要。");
+      expect(screen.queryByRole("button", { name: /重试(摘要|回答)/ })).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(["QA_OPERATION_FAILED", null])("does not retry ordinary failures with code %s", (code) => {
+    render(<MessageList messages={[{ ...failed, safe_error_code: code }]} onSources={vi.fn()} onRetry={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: "重试回答" })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["summary", "重试摘要"],
+    ["auto", "重试回答"],
+  ] as const)("retries QA_ENGINE_BUSY in %s mode only until a child exists", async (mode, label) => {
+    const busyFailure = { ...failed, mode, safe_error_code: "QA_ENGINE_BUSY" };
+    const onRetry = vi.fn();
+    const { rerender } = render(<MessageList messages={[busyFailure]} onSources={vi.fn()} onRetry={onRetry} />);
+    await userEvent.click(screen.getByRole("button", { name: label }));
+    expect(onRetry).toHaveBeenCalledWith(busyFailure);
+
+    const child = { ...busyFailure, message_id: "retry-1", retry_of_message_id: failed.message_id, status: "completed" as const };
+    rerender(<MessageList messages={[busyFailure, child]} onSources={vi.fn()} onRetry={onRetry} />);
+    expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
+  });
+
+  it("hides the incomplete summary's retry once a child exists", () => {
+    const incomplete = { ...failed, mode: "summary" as const, safe_error_code: "QA_SUMMARY_INCOMPLETE" };
+    const child = { ...incomplete, message_id: "retry-1", retry_of_message_id: failed.message_id };
+    render(<MessageList messages={[incomplete, child]} onSources={vi.fn()} onRetry={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: "重试摘要" })).not.toBeInTheDocument();
+    expect(screen.getByText("已发起重试，请查看后续摘要。")).toBeVisible();
+    expect(screen.getByText("可选择更少的文档，再生成摘要。")).toBeVisible();
   });
 
   it("offers identifier-only answer and citation note actions only for completed answers", () => {

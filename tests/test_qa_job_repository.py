@@ -526,6 +526,70 @@ def test_summary_retry_keeps_old_synchronous_children_and_request_bindings(repos
         jobs.create_summary_retry_job(OWNER, convo.id, first, "new-key-for-legacy")
 
 
+@pytest.mark.parametrize("legacy_state", ["missing", "unbound", "bound", "collision"])
+def test_legacy_summary_retry_rejects_question_request_ids(repositories, legacy_state):
+    qa, jobs = repositories
+    convo = conversation(qa)
+    original = qa.create_pending_turn(OWNER, convo.id, "Summarize", "summary", "original")
+    failed_id = original.assistant_message.id
+    assert qa.fail_turn(OWNER, failed_id, 0, "QA_ENGINE_BUSY", None)
+
+    ordinary = qa.create_pending_turn(OWNER, convo.id, "Question", "auto", "question-key")
+    assert qa.complete_turn(OWNER, ordinary.assistant_message.id, 0, "Answer", (), "none", None)
+    if legacy_state != "missing":
+        legacy = qa.create_pending_retry(OWNER, convo.id, failed_id, "legacy-key")
+        assert qa.complete_turn(OWNER, legacy.assistant_message.id, 0, "Summary", (), "none", None)
+    with connect(qa.db_path) as conn:
+        if legacy_state == "unbound":
+            conn.execute("delete from qa_retry_requests")
+        elif legacy_state == "collision":
+            conn.execute("update qa_retry_requests set client_request_id = 'question-key'")
+        before = conn.execute("select * from qa_retry_requests").fetchall()
+
+    for key, error_code in (
+        ("  question-key  ", "QA_CLIENT_REQUEST_REUSED"),
+        ("original", "QA_CLIENT_REQUEST_REUSED"),
+        ("  ", "QA_CLIENT_REQUEST_REQUIRED"),
+    ):
+        with pytest.raises(QaValidationError) as rejected:
+            jobs.resolve_legacy_summary_retry(OWNER, convo.id, failed_id, key)
+        assert rejected.value.code == error_code
+        with connect(qa.db_path) as conn:
+            assert conn.execute("select * from qa_retry_requests").fetchall() == before
+
+    if legacy_state in {"unbound", "bound"}:
+        for key in ("  legacy-key  ", "legacy-key", "fresh-key"):
+            resolved = jobs.resolve_legacy_summary_retry(OWNER, convo.id, failed_id, key)
+            assert resolved.id == legacy.assistant_message.id
+        with connect(qa.db_path) as conn:
+            assert conn.execute("select client_request_id from qa_retry_requests").fetchone()[0] == "legacy-key"
+
+
+def test_ordinary_retry_rejects_question_request_ids_before_and_after_binding(repositories):
+    qa, _ = repositories
+    convo = conversation(qa)
+    ordinary = qa.create_pending_turn(OWNER, convo.id, "Question", "auto", "question-key")
+    failed_id = ordinary.assistant_message.id
+    assert qa.fail_turn(OWNER, failed_id, 0, "QA_ENGINE_BUSY", None)
+
+    with pytest.raises(QaValidationError) as rejected:
+        qa.create_pending_retry(OWNER, convo.id, failed_id, "  question-key  ")
+    assert rejected.value.code == "QA_CLIENT_REQUEST_REUSED"
+    with connect(qa.db_path) as conn:
+        assert conn.execute("select count(*) from qa_retry_requests").fetchone()[0] == 0
+    assert len(qa.list_messages(OWNER, convo.id).items) == 2
+
+    retry = qa.create_pending_retry(OWNER, convo.id, failed_id, "new-key")
+    replay = qa.create_pending_retry(OWNER, convo.id, failed_id, "  new-key  ")
+    assert replay.duplicate
+    assert replay.assistant_message.id == retry.assistant_message.id
+    with pytest.raises(QaValidationError) as rejected:
+        qa.create_pending_retry(OWNER, convo.id, failed_id, "question-key")
+    assert rejected.value.code == "QA_CLIENT_REQUEST_REUSED"
+    with connect(qa.db_path) as conn:
+        assert conn.execute("select client_request_id from qa_retry_requests").fetchone()[0] == "new-key"
+
+
 def test_summary_retry_rechecks_busy_and_deletion_under_write_lock(repositories):
     qa, jobs = repositories
     convo = conversation(qa)

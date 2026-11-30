@@ -88,6 +88,8 @@ class Neo4jGraphStore:
         "CREATE CONSTRAINT graph_canonical_entity IF NOT EXISTS "
         "FOR (n:CanonicalEntity) REQUIRE "
         "(n.rag_namespace, n.entity_type, n.normalized_name) IS UNIQUE",
+        "CREATE CONSTRAINT graph_import_fence IF NOT EXISTS "
+        "FOR (n:GraphImportFence) REQUIRE (n.rag_namespace, n.import_document_id) IS UNIQUE",
     )
 
     def __init__(
@@ -216,6 +218,24 @@ class Neo4jGraphStore:
             return [dict(row) for row in result.data()]
         return [dict(row) for row in result]
 
+    @staticmethod
+    def _lock_import_graph(tx, document_id: str, rag_namespace: str, *, deleting: bool) -> bool:
+        # Acquire the node write lock before reading deleted, and hold it
+        # through the graph mutation. The marker stays outside graph payloads.
+        record = tx.run(
+            "/* GRAPH_LOCK_IMPORT */ "
+            "MERGE (fence:GraphImportFence {rag_namespace: $rag_namespace, "
+            "import_document_id: $document_id}) "
+            "SET fence.write_lock = true "
+            "REMOVE fence.write_lock "
+            "SET fence.deleted = coalesce(fence.deleted, false) OR $deleting "
+            "RETURN fence.deleted AS deleted",
+            document_id=document_id,
+            rag_namespace=rag_namespace,
+            deleting=deleting,
+        ).single(strict=True)
+        return bool(record["deleted"])
+
     def replace_document_graph(
         self,
         document_id: str,
@@ -223,6 +243,7 @@ class Neo4jGraphStore:
         graph: Dict[str, Any],
         *,
         rag_namespace: str = "default",
+        respect_deletion: bool = False,
     ) -> Dict[str, int]:
         document_id = self._require_document_id(document_id)
         rag_namespace = self._require_namespace(rag_namespace)
@@ -232,6 +253,10 @@ class Neo4jGraphStore:
         self.initialize_schema()
 
         def write_graph(tx):
+            if respect_deletion and self._lock_import_graph(
+                tx, document_id, rag_namespace, deleting=False
+            ):
+                return {"node_count": 0, "relation_count": 0}
             tx.run(
                 "/* GRAPH_REPLACE_DELETE */ "
                 "MATCH (n {rag_namespace: $rag_namespace, "
@@ -986,11 +1011,16 @@ class Neo4jGraphStore:
         document_id: str,
         *,
         rag_namespace: str = "default",
+        prevent_rebuild: bool = False,
     ) -> Dict[str, int]:
         document_id = self._require_document_id(document_id)
         rag_namespace = self._require_namespace(rag_namespace)
+        if prevent_rebuild:
+            self.initialize_schema()
 
         def delete(tx):
+            if prevent_rebuild:
+                self._lock_import_graph(tx, document_id, rag_namespace, deleting=True)
             result = tx.run(
                 "/* GRAPH_DELETE_COUNT */ "
                 "MATCH (n {rag_namespace: $rag_namespace, "

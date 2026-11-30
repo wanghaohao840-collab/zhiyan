@@ -30,6 +30,7 @@ class QaAnswerResult:
     comparison: Mapping[str, Any] | None = None
     comparison_format: str | None = None
     graph_sources: tuple[QaSourceDraft, ...] = ()
+    finish_reason: str | None = None
 
 
 class QaEngineError(RuntimeError):
@@ -159,6 +160,7 @@ class RagQaAnswerEngine:
             comparison=comparison if isinstance(comparison, Mapping) else None,
             comparison_format=_optional_text(result.data.get("comparison_format")),
             graph_sources=graph_sources,
+            finish_reason=result.data.get("finish_reason"),
         )
 
     def answer_stream(

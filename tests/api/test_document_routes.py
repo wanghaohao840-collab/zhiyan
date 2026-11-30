@@ -213,11 +213,11 @@ def test_delete_uses_cookie_token_and_returns_durable_202(client, services):
     ]
 
 
-def test_delete_rejects_non_uuid_before_service_call(client, services):
+def test_delete_rejects_overlong_id_before_service_call(client, services):
     _owner(client)
 
     response = client.delete(
-        "/api/v1/documents/not-a-uuid",
+        f"/api/v1/documents/{'x' * 201}",
         headers={"X-CSRF-Token": "owner-csrf"},
     )
 

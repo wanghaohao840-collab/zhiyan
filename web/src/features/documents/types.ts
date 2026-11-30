@@ -66,3 +66,13 @@ export type ImportBatch = {
   counts: ImportCounts;
   tasks: ImportTask[];
 };
+
+export type DocumentChunkPreview = {
+  document_id: string;
+  chunk_id: string;
+  page_number: number | null;
+  section: string | null;
+  context_text: string;
+  highlight_start: number | null;
+  highlight_end: number | null;
+};

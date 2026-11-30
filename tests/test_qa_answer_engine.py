@@ -198,7 +198,8 @@ def test_rag_retrieves_only_with_question_but_final_prompt_receives_history() ->
     assert "当前问题" in tool.llm.prompts[-1]
 
 
-def test_streaming_rag_reports_observed_stages_and_provider_deltas(monkeypatch):
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+def test_streaming_rag_reports_observed_stages_and_provider_deltas(monkeypatch, finish_reason):
     events = []
     llm = HelloAgentsLLM()
     llm.client = SimpleNamespace()
@@ -211,7 +212,7 @@ def test_streaming_rag_reports_observed_stages_and_provider_deltas(monkeypatch):
         )])
         assert events[-1] == ("token", "first")
         yield SimpleNamespace(choices=[SimpleNamespace(
-            delta=SimpleNamespace(content=" second"), finish_reason="stop",
+            delta=SimpleNamespace(content=" second"), finish_reason=finish_reason,
         )])
 
     monkeypatch.setattr(llm, "_create_completion", completion)
@@ -243,6 +244,7 @@ def test_streaming_rag_reports_observed_stages_and_provider_deltas(monkeypatch):
     ]
     assert "verifying" not in [event for event, _ in events]
     assert result.answer.startswith("".join(value for event, value in events if event == "token"))
+    assert result.finish_reason == finish_reason
     assert result.sources[0].chunk_id == "chunk-1"
 
 

@@ -362,18 +362,22 @@ function Test-DockerReady {
 
 function Test-ComposeHealth {
     [CmdletBinding()]
-    param([Parameter(Mandatory)]$Config)
+    param([Parameter(Mandatory)]$Config, [switch]$IncludeGraph)
     $requiredServices = @('app', 'qdrant')
+    $profileArguments = @()
+    if ($IncludeGraph) {
+        $requiredServices += 'neo4j'
+        $profileArguments = @('--profile', 'graph')
+    }
     $services = @()
     try {
-        $lines = Invoke-External -FilePath 'docker' -ArgumentList @(
+        $arguments = @(
             'compose',
             '--project-directory', $Config.RepositoryRoot,
             '--file', $Config.ComposeFile,
-            '--env-file', $Config.EnvFile,
-            'ps', '--format', '{{.Service}}|{{.State}}|{{.Health}}',
-            'app', 'qdrant'
-        )
+            '--env-file', $Config.EnvFile
+        ) + $profileArguments + @('ps', '--format', '{{.Service}}|{{.State}}|{{.Health}}') + $requiredServices
+        $lines = Invoke-External -FilePath 'docker' -ArgumentList $arguments
         foreach ($line in $lines) {
             $parts = $line -split '\|', 3
             if ($parts.Count -lt 3 -or $requiredServices -notcontains $parts[0]) {
@@ -403,7 +407,7 @@ function Test-ComposeHealth {
     return [PSCustomObject]@{
         Healthy = ($unhealthy.Count -eq 0)
         Services = @($services)
-        Reason = if ($unhealthy.Count -eq 0) { 'app and qdrant are healthy' } else { 'Unhealthy services: ' + ($unhealthy -join ', ') }
+        Reason = if ($unhealthy.Count -eq 0) { ($requiredServices -join ' and ') + ' are healthy' } else { 'Unhealthy services: ' + ($unhealthy -join ', ') }
     }
 }
 

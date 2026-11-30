@@ -16,7 +16,12 @@ from app.qa_models import (
     QaValidationError,
     SummaryEnqueueResult,
 )
-from app.qa_repository import QaRepository, _not_fenced_clause, _utc_now
+from app.qa_repository import (
+    QaRepository,
+    _not_fenced_clause,
+    _utc_now,
+    _validate_sync_retry_request_id,
+)
 
 
 # The UTC suffix "+" sorts before fractional seconds, unlike "Z".
@@ -215,6 +220,9 @@ class QaJobRepository:
         conn = connect(self.db_path)
         try:
             conn.execute("begin immediate")
+            request_id = _validate_sync_retry_request_id(
+                conn, user_id, conversation_id, client_request_id
+            )
             found = conn.execute(
                 f"""
                 select 1 from qa_messages m
@@ -243,10 +251,13 @@ class QaJobRepository:
             # The original retry helper finds the existing child and preserves
             # its request binding; the check above prevents creating a new one.
             pending = self.qa_repository._create_pending_retry_in_connection(
-                conn, user_id, conversation_id, failed_id, client_request_id, _utc_now()
+                conn, user_id, conversation_id, failed_id, request_id, _utc_now()
             )
             conn.commit()
             return pending.assistant_message
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 

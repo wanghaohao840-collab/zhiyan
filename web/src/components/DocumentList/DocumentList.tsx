@@ -1,4 +1,5 @@
 import { Trash2 } from "lucide-react";
+import { supportsOriginalContentPreview } from "../../features/documents/preview";
 import type { Document } from "../../features/documents/types";
 
 type DocumentRowProps = {
@@ -6,6 +7,7 @@ type DocumentRowProps = {
   document: Document;
   onDelete: (document: Document, trigger: HTMLButtonElement) => void;
   onAsk: (document: Document) => void;
+  onPreview: (document: Document, trigger: HTMLButtonElement) => void;
 };
 
 function formatSize(sizeBytes: number): string {
@@ -30,7 +32,7 @@ function formatDate(value: string): string | undefined {
   }).format(date);
 }
 
-export function DocumentRow({ deleting, document, onDelete, onAsk }: DocumentRowProps) {
+export function DocumentRow({ deleting, document, onDelete, onAsk, onPreview }: DocumentRowProps) {
   const metadata = [
     document.file_suffix.replace(/^\./, "").toUpperCase(),
     document.size_bytes === null ? undefined : formatSize(document.size_bytes),
@@ -46,7 +48,19 @@ export function DocumentRow({ deleting, document, onDelete, onAsk }: DocumentRow
     >
       <span className="document-row__icon" aria-hidden="true">{document.file_suffix.replace(/^\./, "").toUpperCase()}</span>
       <span className="document-row__body">
-        <strong title={document.name}>{document.name}</strong>
+        {supportsOriginalContentPreview(document.file_suffix) ? (
+          <button
+            type="button"
+            className="document-row__preview"
+            aria-label={`预览 ${document.name}`}
+            aria-haspopup="dialog"
+            title={`预览 ${document.name}`}
+            disabled={deleting}
+            onClick={(event) => onPreview(document, event.currentTarget)}
+          >
+            {document.name}
+          </button>
+        ) : <strong title={document.name}>{document.name}</strong>}
         {metadata.length ? <span>{metadata.join(" · ")}</span> : null}
         <span className="document-row__mobile-status">
           {deleting ? "正在删除" : "已导入"}
@@ -73,6 +87,7 @@ type DocumentListProps = {
   documents: Document[];
   onDelete: (document: Document, trigger: HTMLButtonElement) => void;
   onAsk: (document: Document) => void;
+  onPreview: (document: Document, trigger: HTMLButtonElement) => void;
 };
 
 export function DocumentList({
@@ -80,6 +95,7 @@ export function DocumentList({
   documents,
   onDelete,
   onAsk,
+  onPreview,
 }: DocumentListProps) {
   return (
     <section className="document-list-panel" aria-labelledby="document-list-title">
@@ -93,6 +109,7 @@ export function DocumentList({
               deleting={document.document_id === deletingDocumentId}
               onDelete={onDelete}
               onAsk={onAsk}
+              onPreview={onPreview}
             />
           ))}
         </ul>

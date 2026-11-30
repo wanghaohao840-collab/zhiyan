@@ -52,7 +52,13 @@ class DeterministicQaAnswerEngine:
             {},
         )
         document_name = Path(str(record.get("document_name") or "Notes证据.md")).name
+        chunk_id = None
+        if "[preview]" in request.question:
+            rag = runtime.rag_tool
+            chunks = rag._get_pipeline(rag.rag_namespace).get_document_chunks(document_id)
+            chunk_id = chunks[-1]["id"]
         source = QaSourceDraft(
+            chunk_id=chunk_id,
             citation_id="NOTES-E2E-S1",
             document_id=document_id,
             document_name=document_name,

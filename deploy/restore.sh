@@ -339,11 +339,11 @@ mv "$staging" "$data_abs"
 staging=""
 
 if [ -f "$qdrant_archive" ]; then
+    qdrant_mutated=1
     docker run --rm --user 0:0 \
         --mount "type=volume,source=$qdrant_volume,target=/target" \
         --entrypoint sh "$helper_image" -ec \
         'find /target -mindepth 1 -depth -delete'
-    qdrant_mutated=1
     docker run --rm --user 0:0 \
         --mount "type=volume,source=$qdrant_volume,target=/target" \
         --mount "type=bind,source=$archive_dir,target=/backup,readonly" \

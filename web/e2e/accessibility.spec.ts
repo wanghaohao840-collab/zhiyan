@@ -168,6 +168,7 @@ test("populated documents and delete dialog meet axe and keyboard contracts", as
 
   const documentList = page.getByRole("list", { name: "文档列表" });
   const documentRow = documentList.getByRole("listitem", { name: filename });
+  const previewTrigger = documentRow.getByRole("button", { name: `预览 ${filename}` });
   const askTrigger = documentRow.getByRole("button", { name: "开始问答" });
   const deleteTrigger = documentRow.getByRole("button", { name: `删除 ${filename}` });
   await expect(documentRow).toBeVisible({ timeout: 30_000 });
@@ -183,6 +184,16 @@ test("populated documents and delete dialog meet axe and keyboard contracts", as
   });
   await page.getByLabel("按名称筛选").focus();
   await page.getByLabel("按名称筛选").press("Tab");
+  await expectVisibleFocus(previewTrigger);
+  await previewTrigger.press("Enter");
+  const preview = page.getByRole("dialog", { name: "文档预览" });
+  const closePreview = preview.getByRole("button", { name: "关闭文档预览" });
+  await expectVisibleFocus(closePreview);
+  await expect(preview.frameLocator("iframe").locator("body")).toHaveText("Accessible real document.");
+  await closePreview.press("Escape");
+  await expect(preview).toHaveCount(0);
+  await expectVisibleFocus(previewTrigger);
+  await previewTrigger.press("Tab");
   await expectVisibleFocus(askTrigger);
   await askTrigger.press("Tab");
   await expectVisibleFocus(deleteTrigger);

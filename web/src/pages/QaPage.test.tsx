@@ -92,24 +92,38 @@ function renderPage(
 
 describe("QaPage", () => {
   afterEach(() => { vi.unstubAllGlobals(); fetchMock.mockReset(); document.body.style.overflow = ""; });
-  it("uses the returned summary job when the retry has already finished", async () => {
-    const completed: QaJob = {
-      ...runningJob("retried-job", conversation.conversation_id),
-      status: "completed", stage: "completed", progress: 100, updated_at: "done",
-    };
-    const failedSummary = {
-      ...completedMessage,
-      message_id: "old-summary", status: "failed", mode: "summary",
-      content: "", sources: [], safe_error_code: "QA_SUMMARY_INCOMPLETE",
-    };
-    renderPage(true, `/qa?conversation=${conversation.conversation_id}`, [failedSummary], {
-      summaryRetry: completed, jobResult: completed,
-    });
+  it.each(["QA_SUMMARY_INCOMPLETE", "QA_ENGINE_BUSY"])(
+    "uses the returned summary job when the retry for %s has already finished",
+    async (code) => {
+      const completed: QaJob = {
+        ...runningJob("retried-job", conversation.conversation_id),
+        status: "completed", stage: "completed", progress: 100, updated_at: "done",
+      };
+      const failedSummary = {
+        ...completedMessage,
+        message_id: "old-summary", status: "failed", mode: "summary",
+        content: "", sources: [], safe_error_code: code,
+      };
+      renderPage(true, `/qa?conversation=${conversation.conversation_id}`, [failedSummary], {
+        summaryRetry: completed, jobResult: completed,
+      });
 
-    await userEvent.click(await screen.findByRole("button", { name: "重试摘要" }));
-    expect(await screen.findByText("学习摘要 · 已完成")).toBeInTheDocument();
-    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/old-summary/summary-retry"))).toBe(true);
-    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/old-summary/retry"))).toBe(false);
+      await userEvent.click(await screen.findByRole("button", { name: "重试摘要" }));
+      expect(await screen.findByText("学习摘要 · 已完成")).toBeInTheDocument();
+      expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/old-summary/summary-retry"))).toBe(true);
+      expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/old-summary/retry"))).toBe(false);
+    },
+  );
+
+  it.each([
+    ["QA_SUMMARY_CONTEXT_CAPACITY", "请用更少或更短的文档新建对话，再生成摘要。"],
+    ["QA_SUMMARY_INCOMPLETE", "模型没有生成完整摘要。"],
+    ["QA_OPERATION_FAILED", "QA_OPERATION_FAILED"],
+  ])("shows recovery information without a retry for an auto failure with %s", async (code, text) => {
+    const failed = { ...completedMessage, status: "failed", content: "", sources: [], safe_error_code: code };
+    renderPage(true, `/qa?conversation=${conversation.conversation_id}`, [failed]);
+    expect(await screen.findByRole("alert")).toHaveTextContent(text);
+    expect(screen.queryByRole("button", { name: /重试(摘要|回答)/ })).not.toBeInTheDocument();
   });
 
   it("offers a smaller document scope when the summary retry is still incomplete", async () => {

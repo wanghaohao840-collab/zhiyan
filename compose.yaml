@@ -67,10 +67,9 @@ services:
     profiles:
       - graph
     image: neo4j:5.26.28-community@sha256:ff32db30b2baff97971e441b46bfd9c832c1b62c970398ef579244c06b21d357
-    env_file:
-      - ${DEPLOY_ENV_FILE:-deploy/.env}
     environment:
       NEO4J_AUTH: "neo4j/${NEO4J_PASSWORD}"
+      NEO4J_db_tx__log_preallocate: "${NEO4J_TX_LOG_PREALLOCATE:-true}"
     expose:
       - "7474"
       - "7687"
@@ -79,7 +78,7 @@ services:
     healthcheck:
       test:
         - CMD-SHELL
-        - "cypher-shell -u neo4j -p \"$${NEO4J_PASSWORD}\" 'RETURN 1' >/dev/null"
+        - "cypher-shell -u neo4j -p \"$${NEO4J_AUTH#*/}\" 'RETURN 1' >/dev/null"
       interval: 15s
       timeout: 10s
       start_period: 45s
@@ -87,6 +86,7 @@ services:
     networks:
       - app_net
     restart: unless-stopped
+    stop_grace_period: 60s
     cpus: "${NEO4J_CPU_LIMIT:-2.0}"
     mem_limit: "${NEO4J_MEMORY_LIMIT:-2g}"
     pids_limit: ${NEO4J_PIDS_LIMIT:-256}

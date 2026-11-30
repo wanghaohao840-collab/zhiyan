@@ -218,6 +218,81 @@ function Remove-BackupSet {
     }
 }
 
+function Assert-ColdStorageEnvironment {
+    param(
+        [Parameter(Mandatory)]$Config
+    )
+
+    $expectedSettings = @{
+        COMPOSE_PROJECT_NAME = (Read-DeployEnvValue -EnvFile $Config.EnvFile -Name 'COMPOSE_PROJECT_NAME')
+        DEPLOY_DATA_ROOT = $Config.DataRoot
+        DEPLOY_ENV_FILE = $Config.EnvFile
+        QDRANT_VOLUME_NAME = $Config.QdrantVolumeName
+    }
+    foreach ($name in $expectedSettings.Keys) {
+        $current = [Environment]::GetEnvironmentVariable($name, 'Process')
+        if ([string]::IsNullOrWhiteSpace($current)) { continue }
+        $expected = $expectedSettings[$name]
+        if ($name -in @('DEPLOY_DATA_ROOT', 'DEPLOY_ENV_FILE')) {
+            if (-not [IO.Path]::IsPathRooted($current)) { $current = Join-Path $Config.RepositoryRoot $current }
+            $current = [IO.Path]::GetFullPath($current).TrimEnd('\', '/')
+            $expected = $expected.TrimEnd('\', '/')
+        }
+        $matches = if ($name -in @('DEPLOY_DATA_ROOT', 'DEPLOY_ENV_FILE')) { $current -ieq $expected } else { $current -ceq $expected }
+        if (-not $matches) { throw "Conflicting process variable for cold storage target: $name" }
+    }
+}
+
+function Assert-ColdStorageTarget {
+    param(
+        [Parameter(Mandatory)]$Config,
+        [scriptblock]$ExternalInvoker
+    )
+    if ($null -ne $ExternalInvoker) { return }
+    $composeArgs = @(
+        'compose', '--project-directory', $Config.RepositoryRoot, '--file', $Config.ComposeFile,
+        '--env-file', $Config.EnvFile, '--profile', 'graph'
+    )
+    $declaredServices = @(Invoke-External -FilePath 'docker' -ArgumentList ($composeArgs + @('config', '--services')))
+    $expectedBinds = @{
+        app = @{ Destination = '/app/data'; Source = (Join-Path $Config.DataRoot 'app') }
+        neo4j = @{ Destination = '/data'; Source = (Join-Path $Config.DataRoot 'neo4j\data') }
+    }
+    $qdrantContainers = @()
+    foreach ($service in @('app', 'qdrant', 'neo4j')) {
+        if ($declaredServices -notcontains $service) { continue }
+        $containers = @(Invoke-External -FilePath 'docker' -ArgumentList ($composeArgs + @('ps', '--all', '--quiet', $service)))
+        foreach ($id in $containers) {
+            if ($id -notmatch '^[a-f0-9]{12,64}$') { throw 'Compose returned an invalid container ID' }
+            $mounts = Invoke-External -FilePath 'docker' -ArgumentList @('inspect', '--format', '{{json .Mounts}}', $id) | ConvertFrom-Json
+            if ($service -eq 'qdrant') {
+                $target = @($mounts | Where-Object { $_.Destination -ceq '/qdrant/storage' })
+                if ($target.Count -ne 1 -or $target[0].Type -cne 'volume' -or $target[0].Name -cne $Config.QdrantVolumeName) {
+                    throw 'Active Compose project Qdrant mount differs from the configured volume'
+                }
+                $qdrantContainers += $id
+                continue
+            }
+            $bind = $expectedBinds[$service]
+            $target = @($mounts | Where-Object { $_.Destination -ceq $bind.Destination })
+            if ($target.Count -ne 1 -or $target[0].Type -cne 'bind') {
+                throw "Active Compose project $service is missing its configured data bind"
+            }
+            $actual = $target[0].Source -replace '^/(?:run/desktop/mnt|mnt)/host/([a-zA-Z])/', '$1:/'
+            $expected = $bind.Source.Replace('\', '/').TrimEnd('/')
+            if ($actual.Replace('\', '/').TrimEnd('/') -ine $expected) {
+                throw "Active Compose project $service bind differs from the configured data directory"
+            }
+        }
+    }
+    $activeConsumers = @(Invoke-External -FilePath 'docker' -ArgumentList @(
+        'ps', '--no-trunc', '--quiet', '--filter', "volume=$($Config.QdrantVolumeName)"
+    ))
+    if (@($activeConsumers | Where-Object { $qdrantContainers -notcontains $_ }).Count -gt 0) {
+        throw 'The configured Qdrant volume is in use outside the selected Compose Qdrant service'
+    }
+}
+
 function Test-LocalGraphData {
     param(
         [Parameter(Mandatory)]$Config,
@@ -235,16 +310,6 @@ function Test-LocalGraphData {
     }
     if (($GraphRunning -or ($enabled -and -not $AllowMissing)) -and -not $present) {
         throw 'The Neo4j data directory is missing from the deployment data root'
-    }
-    if (($present -or $enabled -or $GraphRunning) -and -not [string]::IsNullOrWhiteSpace($env:DEPLOY_DATA_ROOT)) {
-        $overlay = $env:DEPLOY_DATA_ROOT
-        if (-not [IO.Path]::IsPathRooted($overlay)) {
-            $overlay = Join-Path $Config.RepositoryRoot $overlay
-        }
-        $overlay = [IO.Path]::GetFullPath($overlay).TrimEnd('\', '/')
-        if (-not $overlay.Equals($Config.DataRoot.TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'The Neo4j bind mount must use the same deployment data root as the cold backup'
-        }
     }
     return ($present -or $enabled -or $GraphRunning)
 }
@@ -275,6 +340,8 @@ function Assert-GraphBackupPair {
 Export-ModuleMember -Function @(
     'Assert-BackupPathAncestorsSafe',
     'Assert-BackupTreeSafe',
+    'Assert-ColdStorageEnvironment',
+    'Assert-ColdStorageTarget',
     'Assert-GraphBackupPair',
     'Get-BackupSha256',
     'Get-CompleteBackupSets',

@@ -229,15 +229,12 @@ class QaService:
         self._require_scope_available(session_token, conversation)
         normalized_mode = validate_mode(mode, conversation.documents)
         reserved_slot = False
-        if stream:
-            reserve = getattr(self.worker_pool, "reserve_question_slot", None)
-            if self.worker_pool is None or not callable(reserve) or not reserve():
-                raise QaEngineUnavailableError(
-                    secrets.token_urlsafe(12),
-                    code="QA_ENGINE_BUSY",
-                    retryable=True,
-                )
+
+        def reserve_slot() -> None:
+            nonlocal reserved_slot
+            self._reserve_question_slot()
             reserved_slot = True
+
         try:
             try:
                 pending = self.repository.create_pending_turn(
@@ -246,6 +243,7 @@ class QaService:
                     question,
                     normalized_mode,
                     client_request_id,
+                    before_create=reserve_slot if stream else None,
                 )
             except QaConflictError as error:
                 self.telemetry.record("qa_busy", conversation_id=conversation_id)
@@ -322,15 +320,12 @@ class QaService:
             raise QaRetryNotAllowedError()
         mode = failed.mode or "auto"
         reserved_slot = False
-        if stream:
-            reserve = getattr(self.worker_pool, "reserve_question_slot", None)
-            if self.worker_pool is None or not callable(reserve) or not reserve():
-                raise QaEngineUnavailableError(
-                    secrets.token_urlsafe(12),
-                    code="QA_ENGINE_BUSY",
-                    retryable=True,
-                )
+
+        def reserve_slot() -> None:
+            nonlocal reserved_slot
+            self._reserve_question_slot()
             reserved_slot = True
+
         try:
             try:
                 pending = self.repository.create_pending_retry(
@@ -338,6 +333,7 @@ class QaService:
                     conversation.id,
                     failed.id,
                     client_request_id,
+                    before_create=reserve_slot if stream else None,
                 )
             except QaConflictError as error:
                 self.telemetry.record("qa_busy", conversation_id=conversation.id)
@@ -470,6 +466,15 @@ class QaService:
             raise QaNotFoundError(conversation_id)
         return deletion
 
+    def _reserve_question_slot(self) -> None:
+        reserve = getattr(self.worker_pool, "reserve_question_slot", None)
+        if not callable(reserve) or not reserve():
+            raise QaEngineUnavailableError(
+                secrets.token_urlsafe(12),
+                code="QA_ENGINE_BUSY",
+                retryable=True,
+            )
+
     def _schedule_question(
         self,
         user_id: str,
@@ -586,6 +591,7 @@ class QaService:
             result.sources,
             "available" if result.sources else "none",
             None,
+            finish_reason=result.finish_reason,
         )
         if not committed:
             raise QaNotFoundError(conversation.id)

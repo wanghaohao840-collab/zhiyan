@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { ApiError } from "../api/client";
 import { Button } from "../components/Button/Button";
 import { DocumentList } from "../components/DocumentList/DocumentList";
+import { DocumentPreviewDrawer } from "../components/DocumentPreview/DocumentPreview";
 import {
   DocumentToolbar,
   type DocumentTypeFilter,
@@ -135,12 +136,14 @@ export function DocumentsPage() {
   const [typeFilter, setTypeFilter] = useState<DocumentTypeFilter>("all");
   const [importOpen, setImportOpen] = useState(false);
   const [importTrigger, setImportTrigger] = useState<HTMLElement | null>(null);
+  const [preview, setPreview] = useState<{ documentId: string; trigger: HTMLButtonElement }>();
   const [deleteTarget, setDeleteTarget] = useState<Document>();
   const [deleteTrigger, setDeleteTrigger] = useState<HTMLElement | null>(null);
   const [announcement, setAnnouncement] = useState("");
   const lastAnnouncementRef = useRef("");
   const batches = importsQuery.data ?? [];
   const documents = documentsQuery.data?.items ?? [];
+  const previewDocument = documents.find((document) => document.document_id === preview?.documentId);
 
   useEffect(() => {
     const next = importAnnouncement(batches);
@@ -277,6 +280,7 @@ export function DocumentsPage() {
                   : undefined
               }
               onDelete={openDelete}
+              onPreview={(document, trigger) => setPreview({ documentId: document.document_id, trigger })}
               onAsk={(document) => navigate(`/qa?documents=${encodeURIComponent(document.document_id)}`)}
             />
           )}
@@ -290,6 +294,17 @@ export function DocumentsPage() {
           await mutations.submit.mutateAsync(files);
         }}
       />
+      {preview && previewDocument ? (
+        <DocumentPreviewDrawer
+          target={{
+            documentId: previewDocument.document_id,
+            documentName: previewDocument.name,
+            fileSuffix: previewDocument.file_suffix,
+          }}
+          returnFocusTo={preview.trigger}
+          onClose={() => setPreview(undefined)}
+        />
+      ) : null}
       {deleteTarget ? (
         <DeleteDialog
           document={deleteTarget}

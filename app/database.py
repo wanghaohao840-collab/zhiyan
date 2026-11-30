@@ -435,6 +435,7 @@ def initialize_database(db_path: Path | str) -> None:
         # F1: idempotent upgrade for existing databases missing
         # the conflict_summary column.
         _ensure_column(conn, "data_migrations", "conflict_summary", "text")
+        _ensure_column(conn, "qa_messages", "finish_reason", "text")
         _ensure_column(conn, "qa_message_sources", "chunk_id", "text")
         conn.executescript(LEARNING_SCHEMA)
 

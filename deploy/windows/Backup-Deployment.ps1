@@ -132,7 +132,7 @@ function Invoke-ComposeForServices {
 }
 
 function Test-BackupHealth {
-    param([Parameter(Mandatory)]$Config)
+    param([Parameter(Mandatory)]$Config, [switch]$IncludeGraph)
 
     if ($null -ne $HealthProbe) {
         $result = & $HealthProbe $Config
@@ -142,7 +142,7 @@ function Test-BackupHealth {
         return $null -ne $result -and [bool]$result.Healthy
     }
     return Wait-Until -TimeoutSeconds $HealthTimeoutSeconds -IntervalSeconds 5 -Condition {
-        (Test-ComposeHealth -Config $Config).Healthy
+        (Test-ComposeHealth -Config $Config -IncludeGraph:$IncludeGraph).Healthy
     }
 }
 
@@ -208,6 +208,7 @@ if ($KeepStopped -and $null -eq $InheritedOperationLock) {
     throw 'KeepStopped requires an inherited live exclusive operations lock'
 }
 $config = Get-OperationsConfig -RepositoryRoot $RepositoryRoot -EnvFile $EnvFile -StateRoot $StateRoot -BackupRoot $BackupRoot
+Assert-ColdStorageEnvironment -Config $config
 $dataRoot = $config.DataRoot
 $backupPath = $config.BackupRoot
 if ((Test-PathOverlap $dataRoot $backupPath) -or (Test-PathOverlap $dataRoot $config.StateRoot)) {
@@ -223,6 +224,7 @@ if ($ownsOperationLock) {
 }
 try {
 
+Assert-ColdStorageTarget -Config $config -ExternalInvoker $ExternalInvoker
 $dataParent = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($dataRoot))
 Assert-BackupTreeSafe -Path $dataRoot -AllowedRoot $dataParent | Out-Null
 $backupParent = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($backupPath))
@@ -308,7 +310,7 @@ if ($KeepStopped) {
     }
     return
 }
-if (-not (Test-BackupHealth -Config $config)) {
+if (-not (Test-BackupHealth -Config $config -IncludeGraph:($runningServices -contains 'neo4j'))) {
     throw 'Deployment did not become healthy after the cold backup'
 }
 

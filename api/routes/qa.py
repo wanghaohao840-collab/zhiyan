@@ -328,7 +328,7 @@ async def stream_message(
                     frames.append(_sse(
                         "citations", [source.model_dump(mode="json") for source in sources]
                     ))
-                    frames.append(_sse("done", {}))
+                    frames.append(_sse("done", {"finish_reason": current.finish_reason} if current.finish_reason else {}))
                     yield "".join(frames)
                     return
                 if frames:

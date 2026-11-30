@@ -83,28 +83,37 @@ def write_drill_harness(
     captured_env: Path,
     fail_smoke: bool,
     secret: str,
+    graph: bool = False,
 ) -> None:
     failure_line = (
         f"    throw 'forced smoke failure {secret}'\n" if fail_smoke else "    return\n"
     )
+    graph_listing = "'./neo4j/data/'; " if graph else ""
+    graph_extraction = (
+        "      New-Item -ItemType Directory -Path (Join-Path $target 'neo4j/data') -Force | Out-Null\n"
+        if graph else ""
+    )
+    graph_status = "'neo4j|running|healthy'; " if graph else ""
     path.write_text(
         "$ErrorActionPreference = 'Stop'\n"
         "$runner = {\n"
         "  param([string]$FilePath, [string[]]$ArgumentList)\n"
         f"  [PSCustomObject]@{{ FilePath=$FilePath; Args=@($ArgumentList) }} | ConvertTo-Json -Compress | Add-Content -LiteralPath '{ps_quote(calls)}'\n"
         "  if ($FilePath -eq 'tar.exe') {\n"
-        "    if ($ArgumentList -contains '-tzf') { './app/'; './qdrant/'; return }\n"
+        f"    if ($ArgumentList -contains '-tzf') {{ './app/'; './qdrant/'; {graph_listing}return }}\n"
         "    if ($ArgumentList -contains '-tvzf') { 'drwxr-xr-x user/group 0 2026-01-01 00:00 ./app/'; 'drwxr-xr-x user/group 0 2026-01-01 00:00 ./qdrant/'; return }\n"
         "    if ($ArgumentList -contains '-xzf') {\n"
         "      $target = $ArgumentList[[Array]::IndexOf($ArgumentList, '-C') + 1]\n"
         "      New-Item -ItemType Directory -Path (Join-Path $target 'app') -Force | Out-Null\n"
         "      New-Item -ItemType Directory -Path (Join-Path $target 'qdrant') -Force | Out-Null\n"
+        + graph_extraction +
         "      Set-Content -LiteralPath (Join-Path $target 'app\\restored.txt') -Value restored\n"
         "      return\n"
         "    }\n"
         "  }\n"
         "  if ($FilePath -eq 'docker') {\n"
-        "    if ($ArgumentList -contains 'ps') { 'app|running|healthy'; 'qdrant|running|healthy' }\n"
+        "    if ($ArgumentList -contains 'images') { 'aabbccddeeff'; return }\n"
+        f"    if ($ArgumentList -contains 'ps') {{ 'app|running|healthy'; 'qdrant|running|healthy'; {graph_status}}}\n"
         "    return\n"
         "  }\n"
         "  if ($FilePath -like '*python.exe') {\n"
@@ -115,7 +124,9 @@ def write_drill_harness(
         + "  }\n"
         "  throw \"unexpected external command: $FilePath\"\n"
         "}\n"
-        f"& '{ps_quote(DRILL)}' -RepositoryRoot '{ps_quote(repository)}' -EnvFile '{ps_quote(env_file)}' -StateRoot '{ps_quote(state)}' -BackupRoot '{ps_quote(backups)}' -ExternalInvoker $runner -HealthTimeoutSeconds 5\n",
+        "$env:NEO4J_URI = 'bolt://process-override.invalid:7687'\n"
+        f"& '{ps_quote(DRILL)}' -RepositoryRoot '{ps_quote(repository)}' -EnvFile '{ps_quote(env_file)}' -StateRoot '{ps_quote(state)}' -BackupRoot '{ps_quote(backups)}' -ExternalInvoker $runner -HealthTimeoutSeconds 5\n"
+        "if ($env:NEO4J_URI -ne 'bolt://process-override.invalid:7687') { throw 'process environment was not restored' }\n",
         encoding="utf-8",
     )
 
@@ -591,8 +602,36 @@ def test_restore_rejects_checksum_mismatch_before_external_commands(tmp_path: Pa
     assert not calls.exists()
 
 
+@pytest.mark.parametrize("entrypoint", [BACKUP, RESTORE])
+@pytest.mark.parametrize("name", ["COMPOSE_PROJECT_NAME", "QDRANT_VOLUME_NAME", "DEPLOY_DATA_ROOT"])
+def test_cold_operation_rejects_conflicting_target_overrides(
+    tmp_path: Path, entrypoint: Path, name: str,
+):
+    repository, data, env_file = make_repository(tmp_path)
+    backups = tmp_path / "backups"
+    archive = make_drill_backup(backups)
+    marker = data / "untouched"
+    marker.write_text("original", encoding="ascii")
+    calls = tmp_path / "unexpected-external-call"
+    archive_arg = f" -Archive '{ps_quote(archive)}'" if entrypoint == RESTORE else ""
+    result = run_ps(
+        "$ErrorActionPreference='Stop'; "
+        f"$env:{name}='other-project-or-storage'; "
+        "$runner = { param($file, $args) "
+        f"Set-Content -LiteralPath '{ps_quote(calls)}' -Value $file }}; "
+        f"& '{ps_quote(entrypoint)}'{archive_arg} -RepositoryRoot '{ps_quote(repository)}' "
+        f"-EnvFile '{ps_quote(env_file)}' -StateRoot '{ps_quote(tmp_path / 'state')}' "
+        f"-BackupRoot '{ps_quote(backups)}' -ExternalInvoker $runner"
+    )
+    assert result.returncode != 0
+    assert f"Conflicting process variable for cold storage target: {name}" in result.stdout + result.stderr
+    assert not calls.exists()
+    assert marker.read_text(encoding="ascii") == "original"
+
+
+@pytest.mark.parametrize("graph", [False, True])
 def test_restore_drill_isolates_compose_data_and_port_then_cleans_success(
-    tmp_path: Path,
+    tmp_path: Path, graph: bool,
 ):
     repository, production_data, env_file = make_repository(tmp_path)
     secret = "configured-secret-value"
@@ -600,11 +639,25 @@ def test_restore_drill_isolates_compose_data_and_port_then_cleans_success(
         f"DEPLOY_DATA_ROOT={production_data}\n"
         "APP_BIND_ADDRESS=0.0.0.0\n"
         "APP_PORT=7860\n"
+        "NEO4J_URI=bolt://deployment-graph.invalid:7687\n"
+        "ZHIYAN_GRAPH_ENABLED=1\n"
+        "QDRANT_URL=http://deployment-vector.invalid:6333\n"
         f"LLM_API_KEY={secret}\n",
         encoding="utf-8",
     )
     backups = tmp_path / "backups"
     selected_archive = make_drill_backup(backups)
+    if graph:
+        qdrant = Path(f"{selected_archive}.qdrant-volume.tar.gz")
+        qdrant.write_bytes(b"isolated synthetic vector archive")
+        write_checksum(qdrant)
+        Path(f"{selected_archive}.meta").write_text(json.dumps({
+            "neo4j_data": "neo4j/data",
+            "archive": selected_archive.name,
+            "sha256": hashlib.sha256(selected_archive.read_bytes()).hexdigest(),
+            "qdrant_archive": qdrant.name,
+            "qdrant_sha256": hashlib.sha256(qdrant.read_bytes()).hexdigest(),
+        }), encoding="utf-8")
     (backups / "daily" / "assistant-20260812T030000Z.tar.gz").write_bytes(
         b"newer but incomplete"
     )
@@ -622,6 +675,7 @@ def test_restore_drill_isolates_compose_data_and_port_then_cleans_success(
         captured_env=captured_env,
         fail_smoke=False,
         secret=secret,
+        graph=graph,
     )
 
     result = run_ps(f"& '{ps_quote(harness)}'", timeout=90)
@@ -636,7 +690,10 @@ def test_restore_drill_isolates_compose_data_and_port_then_cleans_success(
     assert project.startswith("assistant-drill-")
     assert project != repository.name.lower()
     assert down[down.index("--project-name") + 1] == project
-    assert "--volumes" not in down
+    assert ("--volumes" in down) == graph
+    assert ("--profile" in up) == graph
+    health = next(args for args in docker if "ps" in args)
+    assert ("neo4j" in health) == graph
     assert not temp_env.exists()
     tar_lists = [
         call["Args"]
@@ -650,6 +707,10 @@ def test_restore_drill_isolates_compose_data_and_port_then_cleans_success(
     assert smoke["Args"][smoke["Args"].index("--project-name") + 1] == project
 
     drill_env = captured_env.read_text(encoding="utf-8-sig")
+    assert "NEO4J_URI=bolt://neo4j:7687" in drill_env
+    assert f"ZHIYAN_GRAPH_ENABLED={int(graph)}" in drill_env
+    assert "QDRANT_URL=http://qdrant:6333" in drill_env
+    assert ".invalid" not in drill_env
     assert "APP_BIND_ADDRESS=127.0.0.1" in drill_env
     port_line = next(line for line in drill_env.splitlines() if line.startswith("APP_PORT="))
     assert int(port_line.split("=", 1)[1]) != 7860

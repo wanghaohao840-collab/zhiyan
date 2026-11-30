@@ -84,6 +84,6 @@ function SearchWorkspace() {
         {hasResults ? <><EvidenceList results={search.data!.results} query={query} onOpen={openEvidence} /><KnowledgeContext /></> : null}
       </section>
     </div>
-    {activeDetail ? <EvidenceDetail key={`${search.data!.request_id}:${activeDetail.rank}:${initialEditing}`} result={activeDetail} initialEditing={initialEditing} onClose={() => setDetail(null)} /> : null}
+    {activeDetail ? <EvidenceDetail key={`${search.data!.request_id}:${activeDetail.rank}:${initialEditing}`} result={activeDetail} fileSuffix={items.find((item) => item.document_id === activeDetail.document_id)?.file_suffix} initialEditing={initialEditing} onClose={() => setDetail(null)} /> : null}
   </article>;
 }

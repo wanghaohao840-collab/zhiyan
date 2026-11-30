@@ -1,5 +1,5 @@
 import type { ApiRequestOptions } from "../../api/client";
-import type { DocumentListResponse, ImportBatch } from "./types";
+import type { DocumentChunkPreview, DocumentListResponse, ImportBatch } from "./types";
 
 export type AuthRequest = <T>(
   input: string,
@@ -8,6 +8,22 @@ export type AuthRequest = <T>(
 
 function segment(value: string): string {
   return encodeURIComponent(value);
+}
+
+export function documentContentUrl(documentId: string): string {
+  return `/api/v1/documents/${segment(documentId)}/content`;
+}
+
+export function getDocumentChunk(
+  request: AuthRequest,
+  documentId: string,
+  chunkId: string,
+  signal?: AbortSignal,
+): Promise<DocumentChunkPreview> {
+  return request<DocumentChunkPreview>(
+    `/api/v1/documents/${segment(documentId)}/chunks/${segment(chunkId)}`,
+    { signal },
+  );
 }
 
 export function listDocuments(

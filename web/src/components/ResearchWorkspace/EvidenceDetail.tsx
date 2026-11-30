@@ -7,6 +7,7 @@ import { useAuth } from "../../auth/AuthProvider";
 import { createNote } from "../../features/notes/api";
 import type { SearchResult } from "../../features/search/types";
 import { Button } from "../Button/Button";
+import { DocumentPreviewContent } from "../DocumentPreview/DocumentPreview";
 import { OverlayDialog } from "../ui";
 import { errorMessage, sourceLocation } from "./presentation";
 
@@ -14,10 +15,12 @@ export function EvidenceDetail({
   result,
   onClose,
   initialEditing = false,
+  fileSuffix,
 }: {
   result: SearchResult;
   onClose: () => void;
   initialEditing?: boolean;
+  fileSuffix?: string;
 }) {
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const alive = useRef(true);
@@ -26,6 +29,7 @@ export function EvidenceDetail({
   const client = useQueryClient();
   const [feedback, setFeedback] = useState("");
   const [editing, setEditing] = useState(initialEditing);
+  const [previewOpen, setPreviewOpen] = useState(false);
   const [body, setBody] = useState(result.excerpt);
   const dirty = editing && body !== result.excerpt;
   const attempt = useRef<{ body: string; id: string } | null>(null);
@@ -129,6 +133,9 @@ export function EvidenceDetail({
         显示检索摘录，不代表全文；相关度仅用于排序，不代表答案可信度。
       </p>
       <div className="search-actions">
+        <Button hierarchy="secondary" aria-expanded={previewOpen} onClick={() => setPreviewOpen(!previewOpen)}>
+          {previewOpen ? "收起上下文" : "查看上下文"}
+        </Button>
         <Button hierarchy="secondary" onClick={() => void copy()}>
           复制引用
         </Button>
@@ -139,6 +146,17 @@ export function EvidenceDetail({
           保存为笔记
         </Button>
       </div>
+      {previewOpen ? (
+        <DocumentPreviewContent
+          target={{
+            documentId: result.document_id,
+            documentName: result.document_name,
+            chunkId: result.locator.chunk_id,
+            fileSuffix,
+            pageNumber: result.page_number,
+          }}
+        />
+      ) : null}
       {feedback ? <p role="status">{feedback}</p> : null}
       {editing ? (
         <form

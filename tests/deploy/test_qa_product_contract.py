@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import struct
 from pathlib import Path
 
@@ -51,12 +52,29 @@ def test_qa_penpot_exports_are_exact_nonempty_pngs() -> None:
         assert _png_dimensions(path) == (width, height)
 
 
-def test_qa_supporting_copy_uses_accessible_primary_text_token() -> None:
+def test_qa_supporting_copy_has_readable_contrast_in_both_themes() -> None:
     stylesheet = QA_STYLE_PATH.read_text(encoding="utf-8")
-    selector = ".qa-header p, .qa-muted, .qa-conversation small, .qa-sources small"
-    rule = next(line for line in stylesheet.splitlines() if line.startswith(selector))
-    assert "var(--color-text-primary)" in rule
-    assert "var(--color-text-secondary)" not in rule
+    themes = (QA_STYLE_PATH.parent / "tokens.css").read_text(encoding="utf-8")
+    palettes = [
+        dict(re.findall(r"--([\w-]+):\s*(#[0-9a-fA-F]{6});", body))
+        for body in re.findall(r"\{([^{}]+)\}", themes)
+        if "--color-surface:" in body
+    ]
+    assert len(palettes) == 2
+
+    def luminance(color: str) -> float:
+        rgb = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb]
+        return sum(v * weight for v, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+    for selector in (".qa-header p", ".qa-muted", ".qa-conversation small", ".qa-sources small"):
+        declarations = re.findall(re.escape(selector) + r"\s*\{([^{}]*)\}", stylesheet)
+        matches = re.findall(r"\bcolor:\s*var\(--([\w-]+)\)", " ".join(declarations))
+        assert matches, selector
+        for palette in palettes:
+            for surface in ("color-surface", "color-surface-subtle"):
+                light, dark = sorted((luminance(palette[matches[-1]]), luminance(palette[surface])), reverse=True)
+                assert (light + 0.05) / (dark + 0.05) >= 4.5, (selector, surface)
 
 
 def test_qa_release_and_evolution_operations_are_documented() -> None:

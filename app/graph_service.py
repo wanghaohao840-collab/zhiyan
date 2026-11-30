@@ -166,22 +166,22 @@ class GraphService:
     def _namespace(user_id: str) -> str:
         return f"pdf_{user_id}"
 
-    def _has_active_document_fence(self, user_id: str, document_id: str) -> bool:
+    @staticmethod
+    def _document_deletion_exists(connection, user_id: str, document_id: str) -> bool:
+        return connection.execute(
+            """
+            select 1 from qa_deletion_fences
+            where user_id = ? and target_type = 'document' and target_id = ?
+            limit 1
+            """,
+            (user_id, document_id),
+        ).fetchone() is not None
+
+    def _has_document_deletion(self, user_id: str, document_id: str) -> bool:
         if self._db_path is None:
             return False
         with closing(connect(self._db_path)) as conn:
-            row = conn.execute(
-                """
-                select 1 from qa_deletion_fences
-                where user_id = ? and target_type = 'document' and target_id = ?
-                  and (
-                      status in ('queued', 'running')
-                      or (status = 'failed' and attempt_count < 3)
-                  )
-                """,
-                (user_id, document_id),
-            ).fetchone()
-            return row is not None
+            return self._document_deletion_exists(conn, user_id, document_id)
 
     def capabilities(self) -> tuple[bool, str | None]:
         if not self._enabled():
@@ -259,10 +259,11 @@ class GraphService:
         """导入成功后以 O(1) 写入异步建图任务并唤醒后台投影 Worker，不阻塞主导入。"""
         if not self._enabled() or self._db_path is None:
             return False
-        if self._has_active_document_fence(task.user_id, task.document_id):
-            return False
         now = _utc_now()
         with closing(connect(self._db_path)) as connection, connection:
+            connection.execute("begin immediate")
+            if self._document_deletion_exists(connection, task.user_id, task.document_id):
+                return False
             connection.execute(
                 """
                 insert into graph_build_jobs (
@@ -296,7 +297,7 @@ class GraphService:
     def build_after_import(self, task, runtime) -> None:
         if not self._enabled():
             return
-        if self._has_active_document_fence(task.user_id, task.document_id):
+        if self._has_document_deletion(task.user_id, task.document_id):
             return
         from hello_agents.core.llm import HelloAgentsLLM
         from hello_agents.memory.graph.extractor import GraphExtractor
@@ -313,15 +314,16 @@ class GraphService:
             {"name": task.original_name},
             rag_namespace=namespace,
         )
-        # NOTE: 耗时 LLM 抽取结束后、写入清理台账与 Neo4j 前再次核验删除栅栏，
-        # 防止抽取期间文档被删除导致已删文档图谱幽灵复活。
-        if self._has_active_document_fence(task.user_id, task.document_id):
+        if self._has_document_deletion(task.user_id, task.document_id):
             return
         with self._connect() as store:
             # Commit the cleanup record before Neo4j publication so a process
             # failure between stores cannot leave an untracked document graph.
             if self._db_path is not None:
                 with closing(connect(self._db_path)) as connection, connection:
+                    connection.execute("begin immediate")
+                    if self._document_deletion_exists(connection, task.user_id, task.document_id):
+                        return
                     connection.execute(
                         "insert or ignore into graph_document_cleanup values (?, ?)",
                         (task.user_id, task.document_id),
@@ -329,6 +331,7 @@ class GraphService:
             store.replace_document_graph(
                 task.document_id, str(uuid4()), graph.to_store_payload(),
                 rag_namespace=namespace,
+                respect_deletion=True,
             )
 
     def delete_document(self, user_id: str, document_id: str) -> None:
@@ -345,7 +348,11 @@ class GraphService:
             if tracked is None:
                 return
         with self._connect() as store:
-            store.delete_document(document_id, rag_namespace=self._namespace(user_id))
+            store.delete_document(
+                document_id,
+                rag_namespace=self._namespace(user_id),
+                prevent_rebuild=True,
+            )
         if self._db_path is not None:
             with closing(connect(self._db_path)) as connection, connection:
                 connection.execute(
@@ -375,7 +382,7 @@ class GraphProjectionWorker:
         self.graph_service.set_worker_wake(self.notify)
 
     def recover_interrupted(self) -> int:
-        """服务启动时将意外中断遗留的 running 建图任务复位为 queued，等待自动重试。"""
+        """重新排队中断的建图任务，已用完尝试次数的任务记录为失败。"""
         now = _utc_now()
         with closing(connect(self.db_path)) as conn, conn:
             updated = conn.execute(
@@ -386,7 +393,16 @@ class GraphProjectionWorker:
                 """,
                 (now, _GRAPH_BUILD_MAX_ATTEMPTS),
             )
-            return updated.rowcount
+            exhausted = conn.execute(
+                """
+                update graph_build_jobs
+                set status = 'failed', next_attempt_at = null,
+                    last_error = 'worker_interrupted', updated_at = ?
+                where status = 'running' and attempt_count >= ?
+                """,
+                (now, _GRAPH_BUILD_MAX_ATTEMPTS),
+            )
+            return updated.rowcount + exhausted.rowcount
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -492,7 +508,7 @@ class GraphProjectionWorker:
         if not self.graph_service._enabled():
             self.graph_service.cancel_pending_build(job.user_id, job.document_id)
             return True
-        if self.graph_service._has_active_document_fence(job.user_id, job.document_id):
+        if self.graph_service._has_document_deletion(job.user_id, job.document_id):
             self.graph_service.cancel_pending_build(job.user_id, job.document_id)
             return True
         runtime = None

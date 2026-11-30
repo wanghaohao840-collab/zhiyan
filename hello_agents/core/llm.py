@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -265,6 +265,7 @@ class HelloAgentsLLM:
         max_tokens: int = 1024,
         *,
         strict: bool = False,
+        on_finish: Callable[[str], None] | None = None,
         **kwargs,
     ) -> Iterable[str]:
         """Stream completion chunks; recover from transient transport errors."""
@@ -285,7 +286,7 @@ class HelloAgentsLLM:
 
         if strict:
             stream = self._create_completion(messages, **request_kwargs)
-            finished = False
+            finish_reason = None
             received_text = False
             try:
                 for chunk in stream:
@@ -306,13 +307,15 @@ class HelloAgentsLLM:
                                 logger.warning(
                                     "LLM strict stream reached length limit; preserving generated answer"
                                 )
-                            finished = True
+                            finish_reason = reason
             finally:
                 close = getattr(stream, "close", None)
                 if callable(close):
                     close()
-            if not finished or not received_text:
+            if finish_reason is None or not received_text:
                 raise RuntimeError("Model stream ended before a complete answer")
+            if on_finish is not None:
+                on_finish(finish_reason)
             return
 
         for attempt in range(self.max_retries + 1):

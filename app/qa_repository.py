@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Sequence
@@ -32,6 +33,33 @@ from app.qa_models import (
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _validate_sync_retry_request_id(
+    conn: sqlite3.Connection,
+    user_id: str,
+    conversation_id: str,
+    client_request_id: str,
+) -> str:
+    request_id = str(client_request_id or "").strip()
+    if not request_id:
+        raise QaValidationError(
+            "QA_CLIENT_REQUEST_REQUIRED", "client request id is required"
+        )
+    used_by_question = conn.execute(
+        """
+        select 1 from qa_messages
+        where user_id = ? and conversation_id = ?
+          and role = 'user' and client_request_id = ?
+        limit 1
+        """,
+        (user_id, conversation_id, request_id),
+    ).fetchone()
+    if used_by_question is not None:
+        raise QaValidationError(
+            "QA_CLIENT_REQUEST_REUSED", "client request id is already in use"
+        )
+    return request_id
 
 
 class QaRepository:
@@ -277,6 +305,7 @@ class QaRepository:
         client_request_id: str,
         *,
         now: str | None = None,
+        before_create: Callable[[], None] | None = None,
     ) -> PendingTurn:
         timestamp = now or _utc_now()
         conn = connect(self.db_path)
@@ -291,6 +320,7 @@ class QaRepository:
                 client_request_id,
                 retry_of_message_id=None,
                 timestamp=timestamp,
+                before_create=before_create,
             )
             conn.commit()
             return result
@@ -308,16 +338,15 @@ class QaRepository:
         client_request_id: str,
         *,
         now: str | None = None,
+        before_create: Callable[[], None] | None = None,
     ) -> PendingTurn:
-        request_id = str(client_request_id or "").strip()
-        if not request_id:
-            raise QaValidationError(
-                "QA_CLIENT_REQUEST_REQUIRED", "client request id is required"
-            )
         timestamp = now or _utc_now()
         conn = connect(self.db_path)
         try:
             conn.execute("begin immediate")
+            request_id = _validate_sync_retry_request_id(
+                conn, user_id, conversation_id, client_request_id
+            )
             result = self._create_pending_retry_in_connection(
                 conn,
                 user_id,
@@ -325,6 +354,7 @@ class QaRepository:
                 failed_assistant_message_id,
                 request_id,
                 timestamp,
+                before_create=before_create,
             )
             conn.commit()
             return result
@@ -345,6 +375,7 @@ class QaRepository:
         memory_id: str | None,
         *,
         now: str | None = None,
+        finish_reason: str | None = None,
     ) -> bool:
         if source_state not in {"available", "none", "legacy_unavailable"}:
             raise QaValidationError("QA_SOURCE_STATE_INVALID", "invalid source state")
@@ -378,7 +409,7 @@ class QaRepository:
             updated = conn.execute(
                 """
                 update qa_messages
-                set status = 'completed', content = ?, source_state = ?,
+                set status = 'completed', content = ?, source_state = ?, finish_reason = ?,
                     memory_id = ?, memory_sync_status = ?, safe_error_code = null,
                     trace_id = null, version = version + 1, updated_at = ?,
                     completed_at = ?
@@ -388,6 +419,7 @@ class QaRepository:
                 (
                     str(answer),
                     source_state,
+                    finish_reason,
                     memory_id,
                     memory_status,
                     timestamp,
@@ -913,6 +945,7 @@ class QaRepository:
         *,
         retry_of_message_id: str | None,
         timestamp: str,
+        before_create: Callable[[], None] | None = None,
     ) -> PendingTurn:
         normalized_question = normalize_question(question)
         request_id = str(client_request_id or "").strip()
@@ -977,6 +1010,10 @@ class QaRepository:
                     "QA_RETRY_NOT_ALLOWED", "retry target is not a failed answer"
                 )
 
+        # Keep admission and the idempotency lookup in the same transaction.
+        # Replays bypass queue reservation even when a concurrent request filled it.
+        if before_create is not None:
+            before_create()
         busy = conn.execute(
             """
             select 1 from qa_messages
@@ -1080,6 +1117,8 @@ class QaRepository:
         failed_assistant_message_id: str,
         client_request_id: str,
         timestamp: str,
+        *,
+        before_create: Callable[[], None] | None = None,
     ) -> PendingTurn:
         conversation = conn.execute(
             f"""
@@ -1188,6 +1227,8 @@ class QaRepository:
                 True,
             )
 
+        if before_create is not None:
+            before_create()
         busy = conn.execute(
             """
             select 1 from qa_messages
@@ -1538,6 +1579,7 @@ def _message_from_row(row: sqlite3.Row, sources: tuple[QaSource, ...]) -> QaMess
         updated_at=row["updated_at"],
         completed_at=row["completed_at"],
         sources=sources,
+        finish_reason=row["finish_reason"],
     )
 
 

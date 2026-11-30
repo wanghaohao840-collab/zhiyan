@@ -34,10 +34,7 @@ from app.session import UserSession
 
 router = APIRouter(prefix="/api/v1/documents", tags=["documents"])
 _PREVIEW_CACHE_CONTROL = "private, no-store"
-# NOTE: 允许标准 UUID 及历史 16–64 位十六进制文档编号，同时在路由层拒绝任意非法字符串
-_DOCUMENT_ID_PATTERN = (
-    r"^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{16,64})$"
-)
+DocumentId = Annotated[str, Path(min_length=1, max_length=200)]
 
 
 def _preview_error(status_code: int, code: str, message: str, *, retryable: bool = False):
@@ -66,7 +63,7 @@ def list_documents(
 
 @router.get("/{document_id}/chunks/{chunk_id}", response_model=DocumentChunkPreviewResponse)
 def get_chunk_preview(
-    document_id: Annotated[str, Path(min_length=1, max_length=200)],
+    document_id: DocumentId,
     chunk_id: Annotated[str, Path(min_length=1, max_length=256)],
     request: Request,
     response: Response,
@@ -86,6 +83,7 @@ def get_chunk_preview(
     return chunk_preview_response(chunk)
 
 
+@router.head("/{document_id}/content", include_in_schema=False)
 @router.get(
     "/{document_id}/content",
     response_class=StreamingResponse,
@@ -97,7 +95,7 @@ def get_chunk_preview(
     },
 )
 def get_document_content(
-    document_id: Annotated[str, Path(min_length=1, max_length=200)],
+    document_id: DocumentId,
     request: Request,
     _session: Annotated[UserSession, Depends(get_current_session)],
     service: Annotated[DocumentLibraryService, Depends(get_document_library_service)],
@@ -129,7 +127,7 @@ def get_document_content(
     start, end = 0, size
     status_code = status.HTTP_200_OK
     ranges = request.headers.getlist("Range")
-    if ranges and "If-Range" not in request.headers:
+    if request.method == "GET" and ranges and "If-Range" not in request.headers:
         try:
             start, end = _parse_byte_range(ranges, size)
         except ValueError:
@@ -144,6 +142,8 @@ def get_document_content(
         headers["Content-Range"] = f"bytes {start}-{end - 1}/{size}"
 
     headers["Content-Length"] = str(end - start)
+    if request.method == "HEAD":
+        return Response(status_code=status_code, headers=headers)
     return StreamingResponse(
         service.read_original_content(token, content, start, end),
         status_code=status_code,
@@ -175,7 +175,7 @@ def _parse_byte_range(values: list[str], size: int) -> tuple[int, int]:
     status_code=status.HTTP_202_ACCEPTED,
 )
 def delete_document(
-    document_id: Annotated[str, Path(pattern=_DOCUMENT_ID_PATTERN)],
+    document_id: DocumentId,
     request: Request,
     _session: Annotated[UserSession, Depends(get_csrf_validated_session)],
     service: Annotated[

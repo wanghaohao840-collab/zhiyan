@@ -111,14 +111,14 @@ function Invoke-ComposeForServices {
 }
 
 function Test-RestoreHealth {
-    param([Parameter(Mandatory)]$Config)
+    param([Parameter(Mandatory)]$Config, [switch]$IncludeGraph)
     if ($null -ne $HealthProbe) {
         $result = & $HealthProbe $Config
         if ($result -is [bool]) { return $result }
         return $null -ne $result -and [bool]$result.Healthy
     }
     return Wait-Until -TimeoutSeconds $HealthTimeoutSeconds -IntervalSeconds 5 -Condition {
-        (Test-ComposeHealth -Config $Config).Healthy
+        (Test-ComposeHealth -Config $Config -IncludeGraph:$IncludeGraph).Healthy
     }
 }
 
@@ -167,6 +167,7 @@ if ($KeepStopped -and $null -eq $InheritedOperationLock) {
     throw 'KeepStopped requires an inherited live exclusive operations lock'
 }
 $config = Get-OperationsConfig -RepositoryRoot $RepositoryRoot -EnvFile $EnvFile -StateRoot $StateRoot -BackupRoot $BackupRoot
+Assert-ColdStorageEnvironment -Config $config
 if ($KeepStopped) {
     Assert-InheritedOperationsLock -Lock $InheritedOperationLock -StateRoot $config.StateRoot | Out-Null
 }
@@ -240,6 +241,7 @@ if ($ownsOperationLock) {
 try {
 $dataParent = [IO.Path]::GetDirectoryName($dataRoot)
 Assert-BackupTreeSafe -Path $dataRoot -AllowedRoot $dataParent | Out-Null
+Assert-ColdStorageTarget -Config $config -ExternalInvoker $ExternalInvoker
 $runningServices = @(Get-RunningDeploymentServices -Config $config)
 $neo4jData = Test-LocalGraphData -Config $config -GraphRunning:($runningServices -contains 'neo4j') -AllowMissing
 if ($neo4jData -and -not $archiveHasGraphData) {
@@ -304,7 +306,9 @@ try {
     }
     if (-not $KeepStopped) {
         Invoke-ComposeForServices -Config $config -Action start -Services $runningServices
-        if (-not (Test-RestoreHealth -Config $config)) { throw 'Deployment did not become healthy after the restore swap' }
+        if (-not (Test-RestoreHealth -Config $config -IncludeGraph:($runningServices -contains 'neo4j'))) {
+            throw 'Deployment did not become healthy after the restore swap'
+        }
     }
 } catch {
     $restoreError = $_
@@ -361,7 +365,7 @@ try {
     }
     if ($rollbackCreated -and $rollbackRestored -and $restartSucceeded) {
         try {
-            if (-not (Test-RestoreHealth -Config $config)) {
+            if (-not (Test-RestoreHealth -Config $config -IncludeGraph:($runningServices -contains 'neo4j'))) {
                 $compensationErrors += 'rollback health: restored deployment did not become healthy'
             }
         } catch {

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -145,6 +146,8 @@ async def open_answer_iterator(parts, conversation_id, message_id):
 
 
 def test_stream_sends_live_frames_and_persists_after_disconnect(qa_parts, monkeypatch):
+    from dataclasses import replace
+
     conversation_id = create_conversation(qa_parts)["conversation_id"]
     started = Event()
     release_model = Event()
@@ -157,7 +160,7 @@ def test_stream_sends_live_frames_and_persists_after_disconnect(qa_parts, monkey
         token_callback("可信")
         started.set()
         assert release_model.wait(5)
-        return answer(runtime, request)
+        return replace(answer(runtime, request), finish_reason="length")
 
     monkeypatch.setattr(qa_parts.engine, "answer_stream", staged, raising=False)
     monkeypatch.setattr(qa_routes, "STREAM_POLL_SECONDS", 0.01)
@@ -195,6 +198,7 @@ def test_stream_sends_live_frames_and_persists_after_disconnect(qa_parts, monkey
             sleep(0.02)
         messages = qa_parts.client.get(stream_url.split(f"/{message_id}/stream")[0]).json()["items"]
         saved = next(item for item in messages if item["message_id"] == message_id)
+        assert saved["finish_reason"] == "length"
         assert saved["status"] == "completed"
         assert saved["content"] == "可信回答"
         assert qa_parts.engine.calls == 1
@@ -207,6 +211,7 @@ def test_stream_sends_live_frames_and_persists_after_disconnect(qa_parts, monkey
         assert "".join(deltas) == saved["content"]
         assert ("event: citations", saved["sources"]) in [(event, json.loads(data)) for event, data in frames]
         assert frames[-1][0] == "event: done"
+        assert json.loads(frames[-1][1]) == {"finish_reason": "length"}
     finally:
         release_model.set()
 
@@ -299,6 +304,88 @@ def test_stream_queue_full_rejects_with_503_without_polluting_history(qa_parts):
         f"/api/v1/qa/conversations/{conversation_id}/messages"
     ).json()["items"]
     assert messages == []
+
+
+@pytest.mark.parametrize("retry", [False, True], ids=["ask", "retry"])
+def test_stream_queue_full_replays_a_concurrent_request(qa_parts, monkeypatch, retry):
+    conversation_id = create_conversation(qa_parts)["conversation_id"]
+    new_conversation_id = create_conversation(qa_parts)["conversation_id"]
+    messages_url = f"/api/v1/qa/conversations/{conversation_id}/messages"
+    new_messages_url = f"/api/v1/qa/conversations/{new_conversation_id}/messages"
+    answer = qa_parts.engine.answer
+    if retry:
+        def fail(runtime, request, **kwargs):
+            raise QaEngineError("QA_ENGINE_UNAVAILABLE", True)
+
+        monkeypatch.setattr(qa_parts.engine, "answer", fail)
+        urls = []
+        for url in (messages_url, new_messages_url):
+            failed = qa_parts.client.post(
+                url, headers=csrf(qa_parts),
+                json={"question": "重试问题", "client_request_id": str(uuid4())},
+            )
+            assert failed.status_code == 503
+            items = qa_parts.client.get(url).json()["items"]
+            failed_id = next(item["message_id"] for item in items if item["status"] == "failed")
+            urls.append(f"/api/v1/qa/messages/{failed_id}/retry?stream=true")
+        endpoint, new_endpoint = urls
+        monkeypatch.setattr(qa_parts.engine, "answer", answer)
+        payload = {}
+    else:
+        endpoint, new_endpoint = (f"{url}?stream=true" for url in (messages_url, new_messages_url))
+        payload = {"question": "流式问题"}
+
+    worker = qa_parts.services.qa_worker_pool
+    monkeypatch.setattr(worker, "_question_capacity", 1)
+    committing, release = Event(), Event()
+    commit = worker.commit_reserved_question
+
+    def pause_commit(callback):
+        committing.set()
+        assert release.wait(10)
+        return commit(callback)
+
+    monkeypatch.setattr(worker, "commit_reserved_question", pause_commit)
+    worker.start()
+    body = {**payload, "client_request_id": str(uuid4())}
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(qa_parts.client.post, endpoint, headers=csrf(qa_parts), json=body)
+        try:
+            assert committing.wait(10)
+            before = qa_parts.client.get(new_messages_url).json()["items"]
+            assert len(before) == (2 if retry else 0)
+            rejected = qa_parts.client.post(
+                new_endpoint, headers=csrf(qa_parts),
+                json={**payload, "client_request_id": str(uuid4())},
+            )
+            assert rejected.status_code == 503
+            assert rejected.json()["error"]["code"] == "QA_ENGINE_BUSY"
+            assert qa_parts.client.get(new_messages_url).json()["items"] == before
+
+            replay = qa_parts.client.post(endpoint, headers=csrf(qa_parts), json=body)
+            assert replay.status_code == 202, replay.text
+            if retry:
+                repeated_target = qa_parts.client.post(
+                    endpoint, headers=csrf(qa_parts),
+                    json={"client_request_id": str(uuid4())},
+                )
+                assert repeated_target.json()["message_id"] == replay.json()["message_id"]
+        finally:
+            release.set()
+        accepted = first.result(timeout=10)
+    assert accepted.status_code == 202, accepted.text
+    message_id = accepted.json()["message_id"]
+    assert replay.json()["message_id"] == message_id
+    stream = qa_parts.client.get(
+        f"/api/v1/qa/conversations/{conversation_id}/messages/{message_id}/stream"
+    )
+    assert "event: done" in stream.text
+    worker.stop()
+    completed = qa_parts.client.post(endpoint, headers=csrf(qa_parts), json=body)
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["message_id"] == message_id
+    assert qa_parts.engine.calls == 1
+    assert len(qa_parts.client.get(messages_url).json()["items"]) == (3 if retry else 2)
 
 
 def test_retry_supports_streaming_202_and_live_sse(qa_parts, monkeypatch):
@@ -702,7 +789,7 @@ def test_explicit_false_disables_routes_but_not_capabilities_or_lifecycle(
     assert services.stop_calls == 1
 
 
-@pytest.mark.parametrize("code", ["QA_RAG_TRANSIENT", "QA_SUMMARY_INCOMPLETE"])
+@pytest.mark.parametrize("code", ["QA_ENGINE_BUSY", "QA_RAG_TRANSIENT", "QA_SUMMARY_INCOMPLETE"])
 def test_manual_summary_retry_enqueues_same_instruction_without_running_inline(qa_parts, code):
     parts = qa_parts
     convo = create_conversation(parts)["conversation_id"]
@@ -757,6 +844,66 @@ def test_manual_summary_retry_enqueues_same_instruction_without_running_inline(q
         f"/api/v1/qa/messages/{job['assistant_message_id']}/summary-retry",
         headers=csrf(parts), json={"client_request_id": str(uuid4())},
     ).status_code == 409
+
+
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [
+        ("QA_ENGINE_BUSY", 200),
+        ("QA_SUMMARY_CONTEXT_CAPACITY", 409),
+        ("QA_SUMMARY_INCOMPLETE", 409),
+        ("QA_OPERATION_FAILED", 409),
+    ],
+)
+def test_ordinary_retry_matches_error_code_contract(qa_parts, code, status):
+    parts = qa_parts
+    convo = create_conversation(parts)["conversation_id"]
+    user_id = str(parts.services.session_registry.get_session(parts.owner_token).user_id)
+    repo = parts.services.qa_service.repository
+    original = repo.create_pending_turn(user_id, convo, "Question", "auto", str(uuid4()))
+    failed_id = original.assistant_message.id
+    assert repo.fail_turn(user_id, failed_id, 0, code, None)
+
+    result = parts.client.post(
+        f"/api/v1/qa/messages/{failed_id}/retry",
+        headers=csrf(parts), json={"client_request_id": str(uuid4())},
+    )
+    assert result.status_code == status, result.text
+    if status == 200:
+        assert result.json()["retry_of_message_id"] == failed_id
+        assert result.json()["status"] == "completed"
+        assert parts.engine.calls == 1
+    else:
+        assert result.json()["error"]["code"] == "QA_RETRY_NOT_ALLOWED"
+        assert parts.engine.calls == 0
+
+
+def test_legacy_summary_retry_route_rejects_a_question_request_id(qa_parts):
+    parts = qa_parts
+    convo = create_conversation(parts)["conversation_id"]
+    user_id = str(parts.services.session_registry.get_session(parts.owner_token).user_id)
+    repo = parts.services.qa_service.repository
+    original = repo.create_pending_turn(user_id, convo, "Summarize", "summary", str(uuid4()))
+    failed_id = original.assistant_message.id
+    assert repo.fail_turn(user_id, failed_id, 0, "QA_ENGINE_BUSY", None)
+    key = str(uuid4())
+    ordinary = parts.client.post(
+        f"/api/v1/qa/conversations/{convo}/messages",
+        headers=csrf(parts), json={"question": "Question", "mode": "auto", "client_request_id": key},
+    )
+    assert ordinary.status_code == 200, ordinary.text
+    retry_key = str(uuid4())
+    legacy = repo.create_pending_retry(user_id, convo, failed_id, retry_key)
+    assert repo.complete_turn(user_id, legacy.assistant_message.id, 0, "Summary", (), "none", None)
+
+    url = f"/api/v1/qa/messages/{failed_id}/retry"
+    duplicate = parts.client.post(url, headers=csrf(parts), json={"client_request_id": key})
+    assert duplicate.status_code == 422, duplicate.text
+    assert duplicate.json()["error"]["code"] == "QA_CLIENT_REQUEST_REUSED"
+    replay = parts.client.post(url, headers=csrf(parts), json={"client_request_id": retry_key})
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["message_id"] == legacy.assistant_message.id
+    assert parts.engine.calls == 1
 
 
 def test_summary_capacity_failure_is_visible_and_does_not_offer_retry(qa_parts):

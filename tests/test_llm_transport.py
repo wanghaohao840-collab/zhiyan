@@ -162,7 +162,9 @@ class HelloAgentsLLMTransportTests(unittest.TestCase):
         ]
         llm = self.make_llm([iter(empty_mid_then_stop), iter(length_truncated), iter(filtered)])
         self.assertEqual(list(llm.stream_invoke("hello", strict=True)), ["第一段", "第二段"])
-        self.assertEqual(list(llm.stream_invoke("hello", strict=True)), ["达到上限的完整正文"])
+        reasons = []
+        self.assertEqual(list(llm.stream_invoke("hello", strict=True, on_finish=reasons.append)), ["达到上限的完整正文"])
+        self.assertEqual(reasons, ["length"])
         with self.assertRaisesRegex(RuntimeError, "content_filter"):
             list(llm.stream_invoke("hello", strict=True))
 

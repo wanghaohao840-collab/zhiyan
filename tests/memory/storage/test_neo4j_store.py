@@ -16,7 +16,9 @@ class FakeResult:
     def data(self):
         return list(self._records)
 
-    def single(self):
+    def single(self, strict=False):
+        if strict:
+            assert len(self._records) == 1
         return self._records[0] if self._records else None
 
 
@@ -307,6 +309,38 @@ def test_build_lookup_and_delete_are_document_scoped():
     ]
     assert scoped
     assert all(params["document_id"] == "doc-1" for params in scoped)
+
+
+def test_import_graph_deletion_marker_shares_the_graph_write_transaction():
+    driver = RecordingDriver(responses={"GRAPH_LOCK_IMPORT": [{"deleted": True}]})
+    store = Neo4jGraphStore(driver=driver)
+
+    assert store.replace_document_graph(
+        "doc-1", "build-1", sample_graph(),
+        rag_namespace="tenant-a", respect_deletion=True,
+    ) == {"node_count": 0, "relation_count": 0}
+    blocked_write = driver.transactions[-1].calls
+    assert len(blocked_write) == 1
+    lock_query, lock_params = blocked_write[0]
+    assert "GraphImportFence" in lock_query
+    assert "SET fence.write_lock" in lock_query
+    assert lock_params == {
+        "rag_namespace": "tenant-a", "document_id": "doc-1", "deleting": False,
+    }
+
+    store.delete_document("doc-1", rag_namespace="tenant-a", prevent_rebuild=True)
+    delete_calls = driver.transactions[-1].calls
+    assert delete_calls[0] == (lock_query, {**lock_params, "deleting": True})
+    assert any("GRAPH_DELETE */" in query for query, _ in delete_calls[1:])
+
+    driver.responses["GRAPH_LOCK_IMPORT"] = [{"deleted": False}]
+    assert store.replace_document_graph(
+        "doc-1", "build-2", sample_graph(),
+        rag_namespace="tenant-b", respect_deletion=True,
+    )["node_count"] > 0
+    allowed_write = driver.transactions[-1].calls
+    assert allowed_write[0] == (lock_query, {**lock_params, "rag_namespace": "tenant-b"})
+    assert any("GRAPH_WRITE_DOCUMENT" in query for query, _ in allowed_write[1:])
 
 
 def test_graph_query_uses_independent_cursors_and_excludes_chunk_content():

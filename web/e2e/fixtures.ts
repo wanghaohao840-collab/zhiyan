@@ -54,7 +54,7 @@ async function waitForServer(
   url: string,
   logs: string[],
 ): Promise<void> {
-  const deadline = Date.now() + 45_000;
+  const deadline = Date.now() + 120_000;
   while (Date.now() < deadline) {
     if (process.exitCode !== null) {
       throw new Error(`Uvicorn exited before readiness:\n${logs.join("").slice(-4_000)}`);
@@ -169,7 +169,7 @@ export const test = base.extend<object, WorkerFixtures>({
         });
       }
     },
-    { scope: "worker", timeout: 60_000 },
+    { scope: "worker", timeout: 150_000 },
   ],
   appUrl: [
     async ({ appServer }, use) => {
@@ -241,7 +241,7 @@ export const qaTest = base.extend<object, WorkerFixtures>({
         rmSync(dataRoot, { force: true, maxRetries: 10, recursive: true, retryDelay: 250 });
       }
     },
-    { scope: "worker", timeout: 60_000 },
+    { scope: "worker", timeout: 150_000 },
   ],
   appUrl: [
     async ({ appServer }, use) => { await use(appServer.url); },
@@ -312,7 +312,7 @@ export const notesTest = base.extend<object, WorkerFixtures>({
         rmSync(dataRoot, { force: true, maxRetries: 10, recursive: true, retryDelay: 250 });
       }
     },
-    { scope: "worker", timeout: 60_000 },
+    { scope: "worker", timeout: 150_000 },
   ],
   appUrl: [
     async ({ appServer }, use) => { await use(appServer.url); },

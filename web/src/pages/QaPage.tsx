@@ -3,6 +3,7 @@ import { type CSSProperties, useCallback, useEffect, useMemo, useState } from "r
 import { useSearchParams } from "react-router-dom";
 import { ApiError } from "../api/client";
 import { Button } from "../components/Button/Button";
+import { DocumentPreviewDrawer, type DocumentPreviewTarget } from "../components/DocumentPreview/DocumentPreview";
 import {
   ConversationList,
   MessageList,
@@ -48,6 +49,11 @@ export function QaPage() {
   const conversation = useQaConversation(enabled ? selectedId : undefined);
   const messages = useQaMessages(enabled ? selectedId : undefined);
   const documents = useDocumentsQuery();
+  const documentItems = documents.data?.items;
+  const fileSuffixes = useMemo(
+    () => new Map(documentItems?.map((item) => [item.document_id, item.file_suffix])),
+    [documentItems],
+  );
   const mutations = useQaMutations();
   // NOTE: 仅跟踪显式进入流式的活跃消息，流结束或服务端消息收敛为终态后立即停用，
   // 杜绝切走会话再返回时对已完成/已删历史消息重新建立 EventSource 连接。
@@ -96,6 +102,16 @@ export function QaPage() {
   const [sourceMessageId, setSourceMessageId] = useState<string>();
   const [activeCitationId, setActiveCitationId] = useState<string>();
   const [sourceOpen, setSourceOpen] = useState(false);
+  const [preview, setPreview] = useState<{
+    conversationId: string | undefined;
+    target: DocumentPreviewTarget;
+    trigger: HTMLButtonElement;
+  }>();
+  const activePreview = preview?.conversationId === selectedId ? preview : undefined;
+
+  function openPreview(target: DocumentPreviewTarget, trigger: HTMLButtonElement) {
+    setPreview({ conversationId: selectedId, target, trigger });
+  }
   const [conversationOpen, setConversationOpen] = useState(false);
   const [conversationTrigger, setConversationTrigger] = useState<HTMLElement | null>(null);
   const [sourceTrigger, setSourceTrigger] = useState<HTMLElement | null>(null);
@@ -416,6 +432,8 @@ export function QaPage() {
           activeCitationId={activeCitationId}
           messageId={sourceMessageId}
           notesEnabled={enabled && notesEnabled}
+          fileSuffixes={fileSuffixes}
+          onPreview={openPreview}
         />
       </div>
       {conversationOpen ? (
@@ -447,7 +465,7 @@ export function QaPage() {
           />
         </QaDrawer>
       ) : null}
-      {sourceOpen ? (
+      {sourceOpen && !activePreview ? (
         <QaDrawer
           title="引用证据"
           className="qa-overlay__panel--sources"
@@ -459,8 +477,17 @@ export function QaPage() {
             activeCitationId={activeCitationId}
             messageId={sourceMessageId}
             notesEnabled={enabled && notesEnabled}
+            fileSuffixes={fileSuffixes}
+            onPreview={openPreview}
           />
         </QaDrawer>
+      ) : null}
+      {activePreview ? (
+        <DocumentPreviewDrawer
+          target={activePreview.target}
+          returnFocusTo={sourceOpen ? null : activePreview.trigger}
+          onClose={() => setPreview(undefined)}
+        />
       ) : null}
       {createOpen ? (
         <QaOverlay title="新建对话" onClose={() => setCreateOpen(false)}>

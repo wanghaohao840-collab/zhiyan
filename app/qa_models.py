@@ -129,6 +129,7 @@ class QaMessage:
     updated_at: str
     completed_at: str | None
     sources: tuple[QaSource, ...] = ()
+    finish_reason: str | None = None
 
 
 @dataclass(frozen=True)
