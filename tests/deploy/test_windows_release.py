@@ -188,8 +188,13 @@ def test_deployment_workflow_is_pinned_and_offline_from_secrets():
         "cffe3f5161a47a6823fbd23d985795b3ed72a4c806da4c4df16266c02accdd6f"
         in workflow
     )
-    assert "pytest tests/deploy" in workflow
-    assert 'sudo ln -s "$(command -v pwsh)" /usr/local/bin/powershell.exe' in workflow
+    ubuntu_job, windows_job = workflow.split("\n  verify-windows:\n", maxsplit=1)
+    assert "pytest tests/deploy --ignore-glob='*/test_windows_*.py'" in ubuntu_job
+    assert "runs-on: windows-2022" in windows_job
+    assert "shell: powershell" in windows_job
+    assert "-Filter 'test_windows_*.py'" in windows_job
+    assert "python -m pytest -q @testFiles" in windows_job
+    assert "/usr/local/bin/powershell.exe" not in workflow
     assert workflow.count('- "web/**"') == 2
     assert workflow.count('- "server.py"') == 2
     assert workflow.count('- "api/**"') == 2

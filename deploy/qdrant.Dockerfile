@@ -7,6 +7,7 @@ RUN test -d /qdrant/static \
     && install -d -o 0 -g 0 -m 0755 /qdrant/static
 
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends wget openssl libssl3t64 \
+    && apt-get install --yes --no-install-recommends wget openssl libssl3t64 perl-base \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libssl3t64)" ge '3.5.7-1~deb13u2' \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' perl-base)" ge '5.40.1-6+deb13u1' \
     && rm -rf /var/lib/apt/lists/*

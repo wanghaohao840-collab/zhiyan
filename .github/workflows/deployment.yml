@@ -46,8 +46,6 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
       - name: Install deployment test dependencies
         run: python3 -m pip install -r requirements.txt
-      - name: Provide the deployment tests' PowerShell command
-        run: sudo ln -s "$(command -v pwsh)" /usr/local/bin/powershell.exe
       - name: Verify React application
         working-directory: web
         run: |
@@ -57,7 +55,7 @@ jobs:
       - name: Verify deployment contracts and Compose configuration
         run: |
           cp deploy/.env.example deploy/.env
-          python3 -m pytest tests/deploy -q
+          python3 -m pytest tests/deploy --ignore-glob='*/test_windows_*.py' -q
           docker compose --env-file deploy/.env config --quiet
       - name: Build local deployment images
         run: docker compose --env-file deploy/.env build app qdrant
@@ -78,3 +76,21 @@ jobs:
             -v /var/run/docker.sock:/var/run/docker.sock:ro \
             -v "$PWD/.trivy-cache:/tmp/trivy-cache" \
             "$trivy_image" image --ignore-unfixed --severity CRITICAL --exit-code 1 --cache-dir /tmp/trivy-cache python_self_agent-qdrant:local
+
+  verify-windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Install Windows deployment test dependencies
+        run: |
+          $pytestRequirement = (Select-String -LiteralPath requirements.txt -Pattern '^pytest==' -List).Line
+          if (-not $pytestRequirement) { throw 'Missing pytest pin in requirements.txt' }
+          python -m pip install $pytestRequirement
+      - name: Verify native Windows deployment operations
+        run: |
+          $testFiles = @(Get-ChildItem -LiteralPath tests/deploy -Filter 'test_windows_*.py' -File | ForEach-Object { $_.FullName })
+          if (-not $testFiles.Count) { throw 'No Windows deployment tests found' }
+          python -m pytest -q @testFiles
